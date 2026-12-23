@@ -1,0 +1,194 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+struct BPos {
+	x: I64
+	y: I64
+}
+
+struct BVel {
+	dx: I64
+	dy: I64
+}
+
+@Bench
+fun BenchIterate100kTwoComponents(b: ^testing.Bench) {
+	const N: I64 = 100_000
+	let posA = Storage[BPos].New()
+	let velA = Storage[BVel].New()
+	let posB = Storage[BPos].New()
+	let velB = Storage[BVel].New()
+	var i = 0
+	for i < N {
+		let e = Entity{ id: i as U32 + 1u32; gen: 1u32 }
+		_ = posA.Insert(e, BPos{ x: i; y: i + 1 })
+		_ = velA.Insert(e, BVel{ dx: i; dy: 1 })
+		_ = posB.Insert(e, BPos{ x: i + 3; y: i - 1 })
+		_ = velB.Insert(e, BVel{ dx: i * 2; dy: -1 })
+		i += 1
+	}
+	let flip = box (0 as I64)
+	b.SetBytes(N * 32)
+	// Rotate two deterministic 100k datasets on every timed iteration.
+	b.Iter(() => {
+		*flip = 1 - *flip
+		let pos = if *flip == 0 { posA } else { posB }
+		let vel = if *flip == 0 { velA } else { velB }
+		let posData = pos.denseData
+		let posEnts = pos.denseEntities
+		let velData = vel.denseData
+		let velGen = vel.denseGen
+		let velSparse = vel.sparse
+		var sum: I64 = 0
+		let n = posData.Len()
+		var k = 0
+		for k < n {
+			let e = posEnts[k]
+			let s = velSparse[e.id as I64]
+			if s >= 0 {
+				let slot = s as I64
+				if velGen[slot] == e.gen {
+					sum += posData[k].x + velData[slot].dx
+				}
+			}
+			k += 1
+		}
+		b.Keep(sum)
+	})
+}
+
+@Bench
+fun BenchSpawnDespawn10k(b: ^testing.Bench) {
+	const N: I64 = 10_000
+	let world = World.New()
+	let pos = Storage[BPos].New()
+	let batch: List[Entity] = List[Entity].WithCapacity(N)
+	b.Iter(() => {
+		batch.Clear()
+		var i = 0
+		var sum: I64 = 0
+		for i < N {
+			let e = world.Spawn() ?? Entity.Null()
+			batch.Push(e)
+			_ = world.Add(pos, e, BPos{ x: i; y: 1 })
+			sum += e.id as I64
+			i += 1
+		}
+		i = 0
+		for i < N {
+			let e = batch[i]
+			if world.Despawn(e) {
+				sum += 1
+			}
+			i += 1
+		}
+		b.Keep(sum + world.EntityCount() + pos.Len())
+	})
+}
+
+@Bench
+fun BenchStorageInsertRemove10k(b: ^testing.Bench) {
+	const N: I64 = 10_000
+	let set = Storage[I64].WithCapacity(N)
+	let entities: List[Entity] = List[Entity].WithCapacity(N)
+	var i = 0
+	for i < N {
+		entities.Push(Entity{ id: i as U32 + 1u32; gen: 1u32 })
+		i += 1
+	}
+	b.Iter(() => {
+		var sum: I64 = 0
+		var k = 0
+		for k < N {
+			_ = set.Insert(entities[k], k * 2)
+			k += 1
+		}
+		k = 0
+		for k < N {
+			match set.Get(entities[k]) {
+				.Some(v) => {
+					sum += v
+				}
+				.None => {}
+			}
+			k += 1
+		}
+		k = 0
+		for k < N {
+			if set.Remove(entities[k]) {
+				sum += 1
+			}
+			k += 1
+		}
+		b.Keep(sum)
+	})
+}
+
+@Bench
+fun BenchQuery2Sparse100k(b: ^testing.Bench) {
+	const N: I64 = 100_000
+	let posA = Storage[I64].New()
+	let velA = Storage[I64].New()
+	let posB = Storage[I64].New()
+	let velB = Storage[I64].New()
+	var i = 0
+	for i < N {
+		let e = Entity{ id: i as U32 + 1u32; gen: 1u32 }
+		_ = posA.Insert(e, i)
+		_ = posB.Insert(e, i * 2)
+		if i % 4 == 0 {
+			_ = velA.Insert(e, i)
+		}
+		if i % 3 == 0 {
+			_ = velB.Insert(e, i)
+		}
+		i += 1
+	}
+	let flip = box (0 as I64)
+	b.Iter(() => {
+		*flip = 1 - *flip
+		if *flip == 0 {
+			let q = Query2(posA, velA)
+			b.Keep(q.Len())
+		} else {
+			let q = Query2(posB, velB)
+			b.Keep(q.Len())
+		}
+	})
+}
+
+@Bench
+fun BenchCommandBufferApply1k(b: ^testing.Bench) {
+	const N: I64 = 1_000
+	let world = World.New()
+	let pos = Storage[I64].New()
+	let entities: List[Entity] = List[Entity].WithCapacity(N)
+	var i = 0
+	for i < N {
+		let e = world.Spawn() ?? Entity.Null()
+		entities.Push(e)
+		_ = world.Add(pos, e, i)
+		i += 1
+	}
+	let counter = box (0 as I64)
+	b.Iter(() => {
+		*counter = *counter + 1
+		let base = *counter * 7
+		var cb = CommandBuffer.New()
+		var k = 0
+		for k < N {
+			cb.Add(pos, entities[k], base + k)
+			k += 1
+		}
+		let p = cb.Spawn()
+		cb.Add(pos, p, base + 99)
+		cb.Despawn(p)
+		cb.Add(pos, entities[0], base + 12345)
+		match world.Flush(var cb) {
+			.Ok(_) => {}
+			.Err(_) => b.Keep(-1)
+		}
+		b.Keep((world.Get(pos, entities[0]) ?? -1) + world.EntityCount())
+	})
+}

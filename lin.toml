@@ -1,0 +1,10 @@
+[package]
+name = "ecs"
+version = "0.1.0"
+entry = "src"
+lin = ">=0.20.0"
+description = "Pure-Lin zero-dependency Entity Component System with generational sparse-set component storage, deferred CommandBuffer, and deterministic queries."
+description_zh = "纯 Lin 零依赖实体组件系统，提供带代际校验的稀疏集组件存储、延迟 CommandBuffer 与确定性查询。"
+license = "Apache-2.0"
+
+[dependencies]

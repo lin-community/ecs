@@ -1,0 +1,9 @@
+//! Zero-dependency pure-Lin Entity Component System (Sparse-Set + generational entities).
+
+/// Package version string.
+pub const VERSION: String = "0.1.0"
+
+/// Returns the package version string.
+pub fun Version() -> String {
+	VERSION
+}

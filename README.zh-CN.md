@@ -1,0 +1,247 @@
+# ecs
+
+纯 Lin 零依赖实体组件系统（ECS）：代际实体句柄、dense/sparse `Storage[T]` 组件存储、确定性查询与延迟 `CommandBuffer` 刷新。
+
+[English](README.md) | 简体中文
+
+---
+
+## 简体中文
+
+### 功能特性
+
+- **代际实体句柄**：`Entity { id: U32, gen: U32 }`，`id` 为 `0` 保留给 `Entity.Null()`。销毁实体时代际递增；id 复用后 `IsAlive`、组件查询/移除与查询都会拒绝旧句柄。
+- **泛型 `Storage[T]` 稀疏集**：紧凑 `denseData: List[T]` + 平行 `denseEntities: List[Entity]` 与 `denseGen: List[U32]` + 稀疏映射 `sparse: List[I32]`（实体 id → dense 槽位）。`Insert` 验证代际（旧句柄拒绝；更新代际可原地惰性替换过期占用），`Remove`/`Take` 以 `O(1)` swap-remove 压缩。
+- **World 生命周期与预算**：`EcsLimits { maxEntities: I64 = 10000000 }`，`Spawn()` 超限返回 `.Err(.LimitExceeded)`，`Despawn()` 递增代际并复用空闲 id，`Reserve` 带预算检查，提供 `IsAlive`、`EntityCount` 与按 id 升序的 `Entities()`。
+- **组件自动清理**：`World.Add` 每个 `Storage` 仅登记一次，`Despawn` 时清理全部已登记存储；独立使用 `Storage` 时也由代际校验隔离旧句柄。
+- **最小驱动集查询**：自由函数 `Query2`/`Query3` 与 `World.Query2`/`World.Query3` 始终遍历最小 dense 存储（`O(min(|A|,|B|))` 次成员探测）；结果按驱动存储的 dense 顺序返回（不做全局排序，保持 `O(min)` 复杂度）。另提供 `Query1`、`ForEach2` 与 `Each1`/`Each2`/`Each3`。
+- **延迟 `CommandBuffer`**：记录 spawn、despawn、add/set、remove；在迭代外安全点调用 `World.Flush(var cmd)` 按 FIFO 批量执行。延迟 `Spawn` 返回占位实体（`Entity.IsPending() == true`），flush 后可用 `CommandBuffer.Resolve` 取得真实实体。
+- **dense 迭代零分配**：公开只读 dense/sparse 视图（`denseEntities`、`denseData`、`denseGen`、`sparse`）与 `DenseEntities()`/`DenseData()` 访问器，支持零分配系统循环（`BenchIterate100kTwoComponents`：`0 B`、`0 allocs`）。
+- **结构化错误**：`EcsErrorKind { DeadEntity; LimitExceeded; InvalidConfig }` 与 `EcsError { kind, message }`，`ToString` 以 `"ecs: "` 开头。
+- **零 `unsafe`、零 FFI、零第三方依赖**。
+
+### 安装
+
+```toml
+[dependencies]
+ecs = { pkg = "lin-community/ecs", version = ">=0.1.0" }
+```
+
+或使用命令行：`lin add lin-community/ecs --as ecs`，随后：
+
+```lin
+import ecs
+```
+
+### 快速开始
+
+```lin
+import ecs
+
+struct Position {
+	x: F64
+	y: F64
+}
+
+struct Velocity {
+	dx: F64
+	dy: F64
+}
+
+pub fun Main() {
+	let world = ecs.World.New()
+	let positions = ecs.Storage[Position].New()
+	let velocities = ecs.Storage[Velocity].New()
+
+	let e1 = match world.Spawn() {
+		.Ok(e) => e
+		.Err(err) => {
+			Println(err.ToString())
+			return
+		}
+	}
+	let e2 = match world.Spawn() {
+		.Ok(e) => e
+		.Err(err) => {
+			Println(err.ToString())
+			return
+		}
+	}
+
+	match world.Add(positions, e1, Position{ x: 1.0; y: 2.0 }) {
+		.Ok(_) => {}
+		.Err(err) => Println(err.ToString())
+	}
+	match world.Add(velocities, e1, Velocity{ dx: 0.5; dy: 0.0 }) {
+		.Ok(_) => {}
+		.Err(err) => Println(err.ToString())
+	}
+	_ = world.Add(positions, e2, Position{ x: 4.0; y: 4.0 })
+
+	// 最小驱动集查询：仅返回同时拥有两个组件的存活实体。
+	let moving = world.Query2(positions, velocities)
+	for i in 0..moving.Len() {
+		let e = moving[i]
+		match world.Get(positions, e) {
+			.Some(p) => Println("moving entity #" + (e.id as I64).ToString() + " x=" + p.x.ToString())
+			.None => {}
+		}
+	}
+
+	// 销毁会清理已登记存储，并使 e1 旧代际句柄失效。
+	if world.Despawn(e1) {
+		Println("alive=" + world.EntityCount().ToString())
+	}
+	let reused = match world.Spawn() {
+		.Ok(e) => e
+		.Err(_) => ecs.Entity.Null()
+	}
+	Println("old alive? " + world.IsAlive(e1).ToString()) // false
+	Println("new alive? " + world.IsAlive(reused).ToString()) // true
+}
+```
+
+### CommandBuffer 示例
+
+```lin
+import ecs
+
+let world = ecs.World.New()
+let health = ecs.Storage[I64].New()
+let e = world.Spawn() ?? ecs.Entity.Null()
+_ = world.Add(health, e, 10)
+
+// 遍历已有 dense 数据时只记录变更，不立即发生结构修改。
+var cb = ecs.CommandBuffer.New()
+cb.Add(health, e, 20)
+let deferred = cb.Spawn()
+cb.Add(health, deferred, 99)
+cb.Remove(health, e)
+
+match world.Flush(var cb) {
+	.Ok(_) => {
+		let spawned = match cb.Resolve(deferred) {
+			.Some(x) => x
+			.None => ecs.Entity.Null()
+		}
+		// spawned 存活且 health=99；e 已无 health 组件。
+		_ = spawned
+	}
+	.Err(err) => Println(err.ToString())
+}
+```
+
+### 零分配 dense 迭代
+
+自定义系统可将公开只读 dense/sparse 视图绑定到循环外，并保留代际校验：
+
+```lin
+let posData = positions.denseData
+let posEnts = positions.denseEntities
+let velData = velocities.denseData
+let velGen = velocities.denseGen
+let velSparse = velocities.sparse
+var sum: F64 = 0.0
+var k = 0
+for k < posData.Len() {
+	let e = posEnts[k]
+	let slot = velSparse[e.id as I64]
+	if slot >= 0 {
+		let s = slot as I64
+		if velGen[s] == e.gen {
+			sum += posData[k].x
+		}
+	}
+	k += 1
+}
+```
+
+公开字段用于只读遍历性能；直接修改 `denseData`、`denseEntities`、`denseGen` 或 `sparse` 可能破坏稀疏/稠密不变量。修改请使用 `Storage`/`World` 方法，并可在诊断或测试中调用 `CheckInvariants()`。
+
+### 公开 API
+
+**Entity**
+
+- `Entity { pub id: U32; pub gen: U32 }`
+- `Entity.Null() -> Entity`、`IsNull()`、`IsPending()`、`IsValid()`、`Equals(other) -> Bool`、`Pack() -> U64`、`ToString() -> String`
+- `PENDING_GEN: U32 = 0xFFFF_FFFF`、`MAX_LIVE_GEN: U32 = 0xFFFF_FFFE`
+
+**错误与预算**
+
+- `EcsErrorKind { DeadEntity; LimitExceeded; InvalidConfig }`
+- `EcsError { pub kind: EcsErrorKind; pub message: String }`、`EcsError.New(kind, message)`、`ToString()` -> `"ecs: <Kind>: <message>"`
+- `EcsLimits { pub maxEntities: I64 = 10000000 }`、`EcsLimits.Default()`
+
+**Storage[T]**（盒装句柄：`Storage[T].New() -> ^Storage[T]`）
+
+- 字段（约定只读）：`pub denseEntities: List[Entity]`、`pub denseData: List[T]`、`pub denseGen: List[U32]`、`pub sparse: List[I32]`
+- `New()`、`WithCapacity(cap)`、`Len()`、`IsEmpty()`、`SparseLen()`、`DenseIndex(e) -> I64`、`EntityAt(slot)`、`ValueAt(slot)`
+- `DenseEntities() -> List[Entity]`、`DenseData() -> List[T]`
+- `Insert(e, value) -> Unit ! EcsError`、`Set(e, value) -> Unit ! EcsError`、`Get(e) -> ?T`、`TryGet(e) -> T ! EcsError`、`Has(e) -> Bool`、`Remove(e) -> Bool`、`Take(e) -> ?T`、`Clear()`
+- `Entities() -> List[Entity]`、`ForEach(cb)`、`ClaimRegistration() -> Bool`、`CheckInvariants() -> Bool`
+
+**World**（盒装句柄：`World.New() -> ^World`）
+
+- `New()`、`NewWithLimits(limits: EcsLimits) -> ^World ! EcsError`、`NewWithLimit(maxEntities: I64) -> ^World ! EcsError`
+- `Spawn() -> Entity ! EcsError`、`TrySpawn() -> Entity ! EcsError`、`Create() -> Entity ! EcsError`、`Despawn(e) -> Bool`、`Destroy(e) -> Bool`
+- `IsAlive(e)`、`EntityCount()`、`FreeCount()`、`Entities() -> List[Entity]`、`Reserve(additional) -> Unit ! EcsError`、`Flush(var cmd: CommandBuffer) -> Unit ! EcsError`
+- `Register[T](slot)`、`Add[T](slot, e, value) -> Unit ! EcsError`、`Set[T](slot, e, value) -> Unit ! EcsError`
+- `Get[T](slot, e) -> ?T`、`TryGet[T](slot, e) -> T ! EcsError`、`Has[T](slot, e) -> Bool`、`Remove[T](slot, e) -> Bool`、`Take[T](slot, e) -> ?T`
+- `Query1[T](slot)`、`Query2[A, B](slotA, slotB)`、`Query3[A, B, C](slotA, slotB, slotC)` -> `List[Entity]`
+- `ForEach2[A, B](slotA, slotB, cb)`、`Each1`、`Each2`、`Each3`
+- 自由函数：`Query2[A, B](sa, sb)`、`Query3[A, B, C](sa, sb, sc)`、`ForEach2[A, B](sa, sb, cb)`
+
+**CommandBuffer**（值句柄：`CommandBuffer.New() -> CommandBuffer`）
+
+- `New()`、`Len()`、`PendingCount()`、`Clear()`
+- `Spawn() -> Entity`（待解析占位实体）、`Despawn(e)`、`Add[T](slot, e, value)`、`Set[T](slot, e, value)`、`Remove[T](slot, e)`
+- `Apply(world) -> Unit ! EcsError`、`Resolve(e) -> ?Entity`
+
+### 性能基线
+
+环境：隔离官方 **Lin 0.20.2（`aarch64-macos`）**，命令：
+
+```bash
+lin bench . --samples 5 --time 200ms
+```
+
+| 基准用例 | Median | +/- | Mean | 吞吐 | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchIterate100kTwoComponents` | 4.6 ms | 10.1% | 4.6 ms | 661.8 MB/s | 0 B | 0 |
+| `BenchSpawnDespawn10k` | 7.4 ms | 13.1% | 7.3 ms | - | 0 B | 0 |
+| `BenchStorageInsertRemove10k` | 4.0 ms | 13.5% | 4.1 ms | - | 0 B | 0 |
+| `BenchQuery2Sparse100k` | 4.0 ms | 19.4% | 4.3 ms | - | 762.3 KB | 15 |
+| `BenchCommandBufferApply1k` | 841.1 us | 16.2% | 942.2 us | - | 63.4 KB | 1017 |
+
+**瓶颈说明（如实测量，未跳过任何校验）**：`BenchIterate100kTwoComponents` 通过带代际校验的 dense/sparse 路径遍历 10 万个双组件实体，实测 **0 B / 0 allocs**，并轮转两组确定性 10 万数据集。参考目标为 `< 1 ms / 0 allocs`；实测 `4.6 ms` 主要受 Lin 0.20.2 安全 `List` 索引开销影响（隔离调优测得单个裸 10 万 `List` 循环约 1.2 ms，双表索引扫描无 ECS 逻辑约 2.1 ms，尚未计入代际校验与稀疏查表）。实现未使用 `unsafe`、指针技巧、隐藏缓存或跳过校验。`BenchQuery2Sparse100k` 选择较小存储作为驱动集，不排序直接按 dense 顺序返回（`O(min(|A|,|B|))`）；其分配来自返回快照列表。`BenchCommandBufferApply1k` 按设计为每条排队命令分配一个闭包（1000 条命令及簿记）。
+
+### 已知限制
+
+- **仅显式组件存储**：无运行时类型反射/擦除；每种组件类型创建一个 `Storage[T]`，显式传给 `World` 操作。
+- **一个 `Storage` 仅属一个 World**：自动销毁清理按存储内部标志只登记一次；不要在多个 World 间共享同一 `Storage`，每个 World 使用独立存储。存储代际校验仍可防止旧句柄覆盖新代际组件。
+- **World 局部句柄**：`(id, gen)` 数值在跨 World 时不具备全局唯一性；不要跨 World 混用句柄。
+- **实体上限**：达到 `maxEntities`（默认 10,000,000）后 `World.Spawn()` 返回 `.Err(.LimitExceeded)`；`NewWithLimits`/`NewWithLimit` 对非正上限返回 `.InvalidConfig`。
+- **查询结果顺序**：`Query2`/`Query3` 按驱动存储的 dense 顺序返回，不做全局排序，保持 `O(min)` 复杂度。自由 `Query2`/`Query3` 仅基于存储；需要 World 存活性过滤时使用 `World.Query2`/`World.Query3`。
+- **CommandBuffer 语义**：占位实体为 `gen == PENDING_GEN` 的 `Entity`，同一缓冲区内必须先有 `Spawn` 命令解析后才能被 `Add`/`Remove`/`Despawn` 使用。`World.Flush(var cb)` 按 FIFO 执行；成功后清空队列，遇首个错误时清空剩余命令并返回错误；已解析的 spawn 结果保留至 `Clear` 前可供 `Resolve` 查询。对已死亡实体或缺失组件的延迟 `Despawn`/`Remove` 为幂等空操作。`CommandBuffer` 是盒装状态的值句柄；传给 `Flush` 需使用可变绑定。
+- **公开 dense/sparse 字段**：为支持零分配自定义遍历而公开；直接写入可能破坏不变量。修改请使用方法，并用 `CheckInvariants()` 校验。
+- **稀疏数组随最大 id 增长**：为大 id 实体插入组件会分配直到该 id 的稀疏槽位（测试覆盖 1,000,000 id）。
+- **代际退役**：真实代际上限为 `MAX_LIVE_GEN`（`0xFFFF_FFFE`）；达到该代际的 id 销毁后不再进入空闲复用列表。`PENDING_GEN` 保留给命令占位符。
+- **并发**：不支持无同步地并发修改同一 World/存储；支持并发只读查询与每协程独立 World，并在 `--race` 下覆盖。
+- 不包含序列化、反射、调度器或系统图；本包仅提供存储、World 生命周期、查询与延迟命令核心。
+
+### 开发
+
+```bash
+lin fetch .
+lin fmt --check .
+lin check --deny-warnings .
+lin test --no-cache .
+lin test --no-cache --race .
+lin bench . --samples 5 --time 200ms
+```
+
+测试覆盖实体代际与过期句柄拒绝、dense/sparse/代际不变量、swap-remove 压缩、大稀疏 id、多 World 隔离、查询过滤/驱动集选择、CommandBuffer 顺序/延迟 flush/错误路径、模型差分对拍、10 万实体批量生命周期与复用防串号、线性扩展测试，以及 8 协程共享只读查询 + 独立 World 并发压测。
+
+### 许可证
+
+Apache-2.0

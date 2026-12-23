@@ -1,0 +1,41 @@
+//! Structured ECS error kinds and diagnostics.
+
+/// Classification of ECS operation failures.
+pub enum EcsErrorKind {
+	/// The entity handle is null, stale, dead, or the requested component is absent.
+	DeadEntity
+	/// A configured entity budget (`EcsLimits.maxEntities`) would be exceeded.
+	LimitExceeded
+	/// A configuration value or deferred command is invalid.
+	InvalidConfig
+}
+
+def EcsErrorKind {
+	/// Returns the canonical machine-friendly kind name.
+	pub fun ToString(self) -> String {
+		match self {
+			.DeadEntity => "DeadEntity"
+			.LimitExceeded => "LimitExceeded"
+			.InvalidConfig => "InvalidConfig"
+		}
+	}
+}
+
+/// Structured error returned by fallible ECS operations.
+pub struct EcsError {
+	pub kind: EcsErrorKind
+	pub message: String
+}
+
+def EcsError {
+	/// Creates a structured ECS error with the given kind and message.
+	pub fun New(kind: EcsErrorKind, message: String) -> EcsError {
+		EcsError{ kind: kind; message: message }
+	}
+
+	/// Formats the error as `"ecs: <Kind>: <message>"`.
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return "ecs: " + self.kind.ToString() }
+		"ecs: " + self.kind.ToString() + ": " + self.message
+	}
+}

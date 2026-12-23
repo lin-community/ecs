@@ -1,0 +1,228 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+struct CPos {
+	x: I64
+	y: I64
+}
+
+struct CVel {
+	dx: I64
+	dy: I64
+}
+
+fun CbufSpawn(t: ^testing.Test, w: ^World) -> Entity {
+	match w.Spawn() {
+		.Ok(e) => e
+		.Err(err) => {
+			t.Fail("spawn failed: " + err.ToString())
+			Entity.Null()
+		}
+	}
+}
+
+@Test
+fun TestCommandBufferDeferredDuringIteration(t: ^testing.Test) {
+	let world = World.New()
+	let pos = Storage[CPos].New()
+	let vel = Storage[CVel].New()
+	let entities: List[Entity] = []
+	var i = 0
+	for i < 5 {
+		let e = CbufSpawn(t, world)
+		entities.Push(e)
+		match world.Add(pos, e, CPos{ x: i * 10; y: i }) {
+			.Ok(_) => {}
+			.Err(err) => t.Fail("setup pos: " + err.ToString())
+		}
+		match world.Add(vel, e, CVel{ dx: i; dy: -i }) {
+			.Ok(_) => {}
+			.Err(err) => t.Fail("setup vel: " + err.ToString())
+		}
+		i += 1
+	}
+
+	var cb = CommandBuffer.New()
+	let n = pos.Len()
+	var k = 0
+	for k < n {
+		let e = pos.EntityAt(k)
+		if e.id == 2u32 {
+			cb.Despawn(e)
+		} else if e.id == 3u32 {
+			cb.Remove(vel, e)
+		} else if e.id == 4u32 {
+			cb.Add(vel, e, CVel{ dx: 99; dy: 99 })
+		}
+		k += 1
+	}
+	let deferred = cb.Spawn()
+	cb.Add(pos, deferred, CPos{ x: 1000; y: 2000 })
+	cb.Add(vel, deferred, CVel{ dx: 7; dy: 8 })
+	t.Equal(cb.Len(), 6, "queued ops count")
+	t.Equal(cb.PendingCount(), 1, "pending spawn count")
+
+	t.Equal(world.EntityCount(), 5, "count unchanged before flush")
+	t.Equal(pos.Len(), 5, "pos unchanged before flush")
+	t.Equal(vel.Len(), 5, "vel unchanged before flush")
+	t.Equal(world.Get(vel, entities[3])?.dx ?? -1, 3, "vel unchanged value")
+	match cb.Resolve(deferred) {
+		.Some(_) => t.Fail("placeholder unresolved before flush")
+		.None => {}
+	}
+
+	match world.Flush(var cb) {
+		.Ok(_) => {}
+		.Err(err) => t.Fail("flush failed: " + err.ToString())
+	}
+	t.Equal(cb.Len(), 0, "queue drained")
+	t.Equal(world.EntityCount(), 5, "despawn + spawn net count")
+	t.Equal(pos.Len(), 5, "pos cleaned then spawned")
+	t.Equal(vel.Len(), 4, "vel removed for id3")
+	t.Assert(!world.IsAlive(entities[1]), "id 2 despawned")
+	t.Assert(!world.Has(pos, entities[1]), "despawn cleaned pos")
+	t.Assert(!world.Has(vel, entities[1]), "despawn cleaned vel")
+	t.Assert(world.IsAlive(entities[2]), "id 3 still alive")
+	t.Assert(!world.Has(vel, entities[2]), "deferred remove vel")
+	t.Assert(world.Has(pos, entities[2]), "pos kept for id 3")
+	t.Equal(world.Get(vel, entities[3])?.dx ?? -1, 99, "deferred add updated vel")
+	let resolved = match cb.Resolve(deferred) {
+		.Some(e) => e
+		.None => {
+			t.Fail("resolved placeholder after flush")
+			Entity.Null()
+		}
+	}
+	t.Assert(world.IsAlive(resolved), "resolved entity alive")
+	t.Equal(world.Get(pos, resolved)?.x ?? -1, 1000, "resolved pos value")
+	t.Equal(world.Get(vel, resolved)?.dy ?? -1, 8, "resolved vel value")
+	match cb.Resolve(entities[0]) {
+		.Some(same) => t.Assert(same.Equals(entities[0]), "non-pending resolve identity")
+		.None => t.Fail("non-pending resolve should be Some")
+	}
+	t.Assert(pos.CheckInvariants() && vel.CheckInvariants(), "command invariants")
+}
+
+@Test
+fun TestCommandBufferOrdering(t: ^testing.Test) {
+	let world = World.New()
+	let pos = Storage[I64].New()
+	let e = CbufSpawn(t, world)
+	var cb = CommandBuffer.New()
+	cb.Add(pos, e, 1)
+	cb.Add(pos, e, 2)
+	cb.Remove(pos, e)
+	cb.Add(pos, e, 3)
+	match world.Flush(var cb) {
+		.Ok(_) => {}
+		.Err(err) => t.Fail("ordering flush failed: " + err.ToString())
+	}
+	t.Equal(world.Get(pos, e) ?? -1, 3, "FIFO order last write wins")
+
+	cb.Clear()
+	cb.Add(pos, e, 4)
+	cb.Remove(pos, e)
+	match world.Flush(var cb) {
+		.Ok(_) => {}
+		.Err(err) => t.Fail("ordering second flush failed: " + err.ToString())
+	}
+	t.Assert(!world.Has(pos, e), "add then remove ends absent")
+
+	cb.Clear()
+	let p = cb.Spawn()
+	cb.Add(pos, p, 5)
+	cb.Remove(pos, p)
+	match world.Flush(var cb) {
+		.Ok(_) => {}
+		.Err(err) => t.Fail("placeholder remove flush failed: " + err.ToString())
+	}
+	let real = match cb.Resolve(p) {
+		.Some(x) => x
+		.None => {
+			t.Fail("placeholder should resolve")
+			Entity.Null()
+		}
+	}
+	t.Assert(world.IsAlive(real), "spawned entity alive")
+	t.Assert(!world.Has(pos, real), "spawned component removed in order")
+}
+
+@Test
+fun TestCommandBufferErrorPaths(t: ^testing.Test) {
+	let world = World.New()
+	let pos = Storage[I64].New()
+	let e = CbufSpawn(t, world)
+	match world.Add(pos, e, 10) {
+		.Ok(_) => {}
+		.Err(_) => t.Fail("setup add")
+	}
+	var cb = CommandBuffer.New()
+
+	cb.Add(pos, Entity{ id: 9u32; gen: PENDING_GEN }, 20)
+	match world.Flush(var cb) {
+		.Ok(_) => t.Fail("unresolved placeholder must fail")
+		.Err(err) => t.Equal(err.kind, .InvalidConfig, "unresolved kind")
+	}
+	t.Equal(cb.Len(), 0, "buffer cleared on error")
+	t.Equal(world.Get(pos, e) ?? -1, 10, "prior state unchanged")
+
+	let dead = CbufSpawn(t, world)
+	t.Assert(world.Despawn(dead), "despawn target")
+	cb.Add(pos, dead, 30)
+	cb.Add(pos, e, 11)
+	match world.Flush(var cb) {
+		.Ok(_) => t.Fail("dead add must fail")
+		.Err(err) => t.Equal(err.kind, .DeadEntity, "dead add error kind")
+	}
+	t.Equal(cb.Len(), 0, "buffer cleared after dead add error")
+	t.Equal(world.Get(pos, e) ?? -1, 10, "later op discarded on failure")
+
+	cb.Clear()
+	cb.Despawn(dead)
+	cb.Remove(pos, e)
+	cb.Remove(pos, dead)
+	match world.Flush(var cb) {
+		.Ok(_) => {}
+		.Err(err) => t.Fail("no-op deferred ops failed: " + err.ToString())
+	}
+	t.Assert(!world.Has(pos, e), "deferred remove applied")
+	t.Equal(world.EntityCount(), 1, "world count unchanged")
+
+	cb.Clear()
+	let beforeCount = world.EntityCount()
+	let temp = cb.Spawn()
+	cb.Despawn(temp)
+	match world.Flush(var cb) {
+		.Ok(_) => {}
+		.Err(err) => t.Fail("spawn+despawn flush failed: " + err.ToString())
+	}
+	t.Equal(world.EntityCount(), beforeCount, "spawn+despawn net zero")
+	let resolved = match cb.Resolve(temp) {
+		.Some(x) => x
+		.None => {
+			t.Fail("temp should resolve")
+			Entity.Null()
+		}
+	}
+	t.Assert(!world.IsAlive(resolved), "cancelled placeholder not alive")
+}
+
+@Test
+fun TestCommandBufferClearDiscards(t: ^testing.Test) {
+	let world = World.New()
+	let pos = Storage[I64].New()
+	var cb = CommandBuffer.New()
+	let p = cb.Spawn()
+	cb.Add(pos, p, 42)
+	t.Assert(cb.Len() > 0, "ops queued")
+	cb.Clear()
+	t.Equal(cb.Len(), 0, "ops cleared")
+	t.Equal(cb.PendingCount(), 0, "pending cleared")
+	match world.Flush(var cb) {
+		.Ok(_) => {}
+		.Err(_) => t.Fail("empty flush ok")
+	}
+	t.Equal(world.EntityCount(), 0, "cleared commands did not spawn")
+	t.Equal(pos.Len(), 0, "cleared commands did not add")
+}

@@ -1,0 +1,384 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import std.time
+
+struct SPos {
+	x: I64
+	y: I64
+}
+
+struct SVel {
+	dx: I64
+	dy: I64
+}
+
+fun StressSpawn(t: ^testing.Test, w: ^World) -> Entity {
+	match w.Spawn() {
+		.Ok(e) => e
+		.Err(err) => {
+			t.Fail("stress spawn failed: " + err.ToString())
+			Entity.Null()
+		}
+	}
+}
+
+@Test
+fun TestDifferentialNaiveModel(t: ^testing.Test) {
+	let world = World.New()
+	let pos = Storage[I64].New()
+	let tag = Storage[I64].New()
+	var alive: List[Entity] = []
+	let modelPos: Map[U64, I64] = [:]
+	let modelTag: Map[U64, I64] = [:]
+	var rng: I64 = 12345
+	var step = 0
+	for step < 2500 {
+		let r = NextRand(var rng)
+		let op = r % 10
+		if op < 2 {
+			let e = StressSpawn(t, world)
+			if !e.IsNull() {
+				alive.Push(e)
+				if NextRand(var rng) % 2 == 0 {
+					let v = NextRand(var rng) % 1000
+					match world.Add(pos, e, v) {
+						.Ok(_) => {
+							modelPos.Set(e.Pack(), v)
+						}
+						.Err(err) => t.Fail("model spawn add failed: " + err.ToString())
+					}
+				}
+			}
+		} else if op < 4 {
+			if alive.Len() > 0 {
+				let idx = NextRand(var rng) % alive.Len()
+				let e = alive[idx]
+				let last = alive.Len() - 1
+				if idx != last {
+					alive[idx] = alive[last]
+				}
+				_ = alive.Pop()
+				t.Assert(world.Despawn(e), "model despawn must succeed")
+				_ = modelPos.Delete(e.Pack())
+				_ = modelTag.Delete(e.Pack())
+			}
+		} else if op < 7 {
+			if alive.Len() > 0 {
+				let idx = NextRand(var rng) % alive.Len()
+				let e = alive[idx]
+				let v = NextRand(var rng) % 10000
+				match world.Add(pos, e, v) {
+					.Ok(_) => {
+						modelPos.Set(e.Pack(), v)
+					}
+					.Err(err) => t.Fail("model add pos failed: " + err.ToString())
+				}
+			}
+		} else if op < 8 {
+			if alive.Len() > 0 {
+				let idx = NextRand(var rng) % alive.Len()
+				let e = alive[idx]
+				_ = world.Remove(pos, e)
+				_ = modelPos.Delete(e.Pack())
+			}
+		} else if op < 9 {
+			if alive.Len() > 0 {
+				let idx = NextRand(var rng) % alive.Len()
+				let e = alive[idx]
+				let v = NextRand(var rng) % 100
+				match world.Add(tag, e, v) {
+					.Ok(_) => {
+						modelTag.Set(e.Pack(), v)
+					}
+					.Err(err) => t.Fail("model add tag failed: " + err.ToString())
+				}
+			}
+		}
+		if step % 200 == 0 {
+			VerifyModel(t, world, pos, tag, alive, modelPos, modelTag)
+		}
+		step += 1
+	}
+	VerifyModel(t, world, pos, tag, alive, modelPos, modelTag)
+	t.Assert(pos.CheckInvariants(), "model pos invariants")
+	t.Assert(tag.CheckInvariants(), "model tag invariants")
+}
+
+@Test
+fun TestHundredThousandEntitiesLifecycle(t: ^testing.Test) {
+	const N: I64 = 100_000
+	let world = World.New()
+	let pos = Storage[SPos].New()
+	let vel = Storage[SVel].New()
+	let entities: List[Entity] = List[Entity].WithCapacity(N)
+	var spawnFailures = 0
+	var addFailures = 0
+	var i = 0
+	for i < N {
+		let e = world.Spawn() ?? Entity.Null()
+		if e.IsNull() {
+			spawnFailures += 1
+		}
+		entities.Push(e)
+		match world.Add(pos, e, SPos{ x: i; y: i * 2 }) {
+			.Ok(_) => {}
+			.Err(_) => {
+				addFailures += 1
+			}
+		}
+		match world.Add(vel, e, SVel{ dx: i; dy: 1 }) {
+			.Ok(_) => {}
+			.Err(_) => {
+				addFailures += 1
+			}
+		}
+		i += 1
+	}
+	t.Equal(spawnFailures, 0, "no spawn failures")
+	t.Equal(addFailures, 0, "no bulk add failures")
+	t.Equal(world.EntityCount(), N, "100k alive")
+	t.Equal(pos.Len(), N, "100k pos")
+	t.Equal(vel.Len(), N, "100k vel")
+	t.Assert(pos.CheckInvariants() && vel.CheckInvariants(), "bulk storage invariants")
+	t.Equal(world.Get(pos, entities[0])?.x ?? -1, 0, "first entity value")
+	t.Equal(world.Get(pos, entities[50_000])?.x ?? -1, 50_000, "middle entity value")
+	t.Equal(world.Get(vel, entities[99_999])?.dx ?? -1, 99_999, "last entity value")
+
+	let q2 = world.Query2(pos, vel)
+	t.Equal(q2.Len(), N, "100k query2")
+	var qsum: I64 = 0
+	var qi = 0
+	for qi < q2.Len() {
+		qsum += world.Get(pos, q2[qi])?.x ?? -1
+		qi += 1
+	}
+	t.Equal(qsum, (N - 1) * N / 2, "query sum conservation")
+
+	var destroyed = 0
+	var d = 0
+	for d < N {
+		if world.Despawn(entities[d]) {
+			destroyed += 1
+		}
+		d += 2
+	}
+	t.Equal(destroyed, 50_000, "destroyed 50k")
+	t.Equal(world.EntityCount(), 50_000, "50k alive after destroy")
+	t.Equal(pos.Len(), 50_000, "pos cleaned for 50k")
+	t.Equal(vel.Len(), 50_000, "vel cleaned for 50k")
+	t.Assert(pos.CheckInvariants() && vel.CheckInvariants(), "invariants after mass destroy")
+	t.Assert(!world.IsAlive(entities[0]), "removed handle dead")
+	t.Assert(world.IsAlive(entities[1]), "survivor alive")
+	t.Assert(!world.Despawn(entities[0]), "double despawn false after batch")
+
+	let qAfter = world.Query2(pos, vel)
+	t.Equal(qAfter.Len(), 50_000, "query after destroy")
+	var aliveChecked = 0
+	var ai = 0
+	for ai < qAfter.Len() {
+		if world.IsAlive(qAfter[ai]) && world.Has(vel, qAfter[ai]) {
+			aliveChecked += 1
+		}
+		ai += 1
+	}
+	t.Equal(aliveChecked, 50_000, "survivors alive with vel")
+
+	let fresh: List[Entity] = List[Entity].WithCapacity(50_000)
+	var respawnFailures = 0
+	var f = 0
+	for f < 50_000 {
+		let ne = world.Spawn() ?? Entity.Null()
+		if ne.IsNull() {
+			respawnFailures += 1
+		}
+		fresh.Push(ne)
+		match world.Add(pos, ne, SPos{ x: 1_000_000 + f; y: -f }) {
+			.Ok(_) => {}
+			.Err(_) => {
+				respawnFailures += 1
+			}
+		}
+		match world.Add(vel, ne, SVel{ dx: -1; dy: -2 }) {
+			.Ok(_) => {}
+			.Err(_) => {
+				respawnFailures += 1
+			}
+		}
+		f += 1
+	}
+	t.Equal(respawnFailures, 0, "no respawn failures")
+	t.Equal(world.EntityCount(), N, "back to 100k alive")
+	t.Equal(pos.Len(), N, "pos back to 100k")
+	t.Equal(vel.Len(), N, "vel back to 100k")
+
+	var c = 0
+	for c < fresh.Len() {
+		let ne = fresh[c]
+		let old = entities[ne.id as I64 - 1]
+		if world.IsAlive(old) {
+			t.Fail("stale handle became alive after reuse id=" + (old.id as I64).ToString())
+		}
+		match world.Get(pos, old) {
+			.Some(_) => t.Fail("stale pos read succeeded id=" + (old.id as I64).ToString())
+			.None => {}
+		}
+		if world.Has(vel, old) {
+			t.Fail("stale vel has succeeded id=" + (old.id as I64).ToString())
+		}
+		t.Equal(world.Get(pos, ne)?.x ?? -1, 1_000_000 + c, "fresh pos value")
+		t.Equal(world.Get(vel, ne)?.dx ?? -1, -1, "fresh vel value")
+		c += 1
+	}
+	t.Assert(pos.CheckInvariants() && vel.CheckInvariants(), "invariants after reuse")
+
+	let all = world.Entities()
+	t.Equal(all.Len(), N, "all entities enumerated")
+	var k = 0
+	for k < all.Len() {
+		if !world.Despawn(all[k]) {
+			t.Fail("final despawn failed at " + k.ToString())
+		}
+		k += 1
+	}
+	t.Equal(world.EntityCount(), 0, "empty after teardown")
+	t.Equal(pos.Len(), 0, "pos empty after teardown")
+	t.Equal(vel.Len(), 0, "vel empty after teardown")
+	t.Assert(world.Entities().Len() == 0, "Entities empty")
+	t.Assert(pos.CheckInvariants() && vel.CheckInvariants(), "final invariants")
+}
+
+struct ScanWorld {
+	world: ^World
+	pos: ^Storage[I64]
+	vel: ^Storage[I64]
+}
+
+fun BuildScanWorld(n: I64) -> ScanWorld {
+	let world = World.New()
+	let pos = Storage[I64].New()
+	let vel = Storage[I64].New()
+	var i = 0
+	for i < n {
+		let e = world.Spawn() ?? Entity.Null()
+		_ = world.Add(pos, e, i)
+		_ = world.Add(vel, e, i * 2)
+		i += 1
+	}
+	ScanWorld{ world: world; pos: pos; vel: vel }
+}
+
+fun ScanSum(sw: ScanWorld) -> I64 {
+	let posData = sw.pos.denseData
+	let posEnts = sw.pos.denseEntities
+	let velData = sw.vel.denseData
+	let velGen = sw.vel.denseGen
+	let velSparse = sw.vel.sparse
+	var sum: I64 = 0
+	let n = posData.Len()
+	var k = 0
+	for k < n {
+		let e = posEnts[k]
+		let s = velSparse[e.id as I64]
+		if s >= 0 {
+			let slot = s as I64
+			if velGen[slot] == e.gen {
+				sum += posData[k] + velData[slot]
+			}
+		}
+		k += 1
+	}
+	sum
+}
+
+fun BestScanNanos(sw: ScanWorld) -> I64 {
+	var best: I64 = 9223372036854775807
+	var r = 0
+	for r < 5 {
+		let t0 = time.NowNanos()
+		let s = ScanSum(sw)
+		let dt = time.ElapsedNanos(t0)
+		if s < 0 {
+			best = 0
+		}
+		if dt < best {
+			best = dt
+		}
+		r += 1
+	}
+	best
+}
+
+@Test
+fun TestIterationScalingLinear(t: ^testing.Test) {
+	let small = BuildScanWorld(10_000)
+	let large = BuildScanWorld(100_000)
+	t.Equal(ScanSum(small), 3 * 9999 * 10000 / 2, "scan small sum")
+	t.Equal(ScanSum(large), 3 * 99999 * 100000 / 2, "scan large sum")
+	let dSmall = BestScanNanos(small)
+	let dLarge = BestScanNanos(large)
+	t.Assert(dSmall > 0, "small scan must be measurable")
+	t.Assert(dSmall >= 10_000, "small scan unexpectedly tiny: " + dSmall.ToString())
+	let ratio = dLarge / dSmall
+	t.Assert(ratio <= 20, "iteration scaling must be linear (<=20x), got ratio=" + ratio.ToString() + " dSmall=" + dSmall.ToString() + " dLarge=" + dLarge.ToString())
+}
+
+fun VerifyModel(t: ^testing.Test, world: ^World, pos: ^Storage[I64], tag: ^Storage[I64], alive: List[Entity], modelPos: Map[U64, I64], modelTag: Map[U64, I64]) {
+	t.Equal(world.EntityCount(), alive.Len(), "model alive count")
+	t.Equal(pos.Len(), modelPos.Len(), "model pos len")
+	t.Equal(tag.Len(), modelTag.Len(), "model tag len")
+	let lives = world.Entities()
+	t.Equal(lives.Len(), alive.Len(), "model Entities len")
+	var i = 0
+	for i < alive.Len() {
+		let e = alive[i]
+		t.Assert(world.IsAlive(e), "model entity alive")
+		let key = e.Pack()
+		match modelPos.Get(key) {
+			.Some(v) => {
+				t.Assert(world.Has(pos, e), "model has pos")
+				t.Equal(world.Get(pos, e) ?? -1, v, "model pos value")
+			}
+			.None => {
+				t.Assert(!world.Has(pos, e), "model lacks pos")
+			}
+		}
+		match modelTag.Get(key) {
+			.Some(v) => {
+				t.Assert(world.Has(tag, e), "model has tag")
+				t.Equal(world.Get(tag, e) ?? -1, v, "model tag value")
+			}
+			.None => {
+				t.Assert(!world.Has(tag, e), "model lacks tag")
+			}
+		}
+		i += 1
+	}
+	let q2 = world.Query2(pos, tag)
+	var expectedBoth: I64 = 0
+	var j = 0
+	for j < alive.Len() {
+		let key = alive[j].Pack()
+		if modelPos.Has(key) && modelTag.Has(key) {
+			expectedBoth += 1
+		}
+		j += 1
+	}
+	t.Equal(q2.Len(), expectedBoth, "model query2 intersection")
+	var k = 0
+	var bothCount: I64 = 0
+	for k < q2.Len() {
+		let e = q2[k]
+		if world.Has(pos, e) && world.Has(tag, e) {
+			bothCount += 1
+		}
+		k += 1
+	}
+	t.Equal(bothCount, expectedBoth, "model query2 entries own both components")
+	t.Assert(pos.CheckInvariants() && tag.CheckInvariants(), "model invariants")
+}
+
+fun NextRand(var state: I64) -> I64 {
+	state = (state * 1103515245 + 12345) % 2147483648
+	state
+}

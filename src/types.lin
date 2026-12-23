@@ -1,0 +1,249 @@
+//! Core ECS value types: generational `Entity`, `EcsLimits`, and deferred `CommandBuffer`.
+
+/// Generation sentinel used by `CommandBuffer` deferred spawn placeholders.
+/// Real alive generations are capped at `MAX_LIVE_GEN` so placeholder handles
+/// can never collide with a real entity.
+pub const PENDING_GEN: U32 = 0xFFFF_FFFFu32
+
+/// Highest generation a real entity id may reach before it is retired from reuse.
+pub const MAX_LIVE_GEN: U32 = 0xFFFF_FFFEu32
+
+/// Lightweight value handle identifying an entity slot and its generation.
+/// Id `0` is reserved for the empty/null entity; real ids start at `1`.
+pub struct Entity {
+	pub id: U32
+	pub gen: U32
+}
+
+def Entity {
+	/// Returns the null sentinel entity `(0, 0)`.
+	pub fun Null() -> Entity {
+		Entity{ id: 0u32; gen: 0u32 }
+	}
+
+	/// Returns `true` for the sentinel `(0, 0)` handle.
+	@NoGC
+	@Inline
+	pub fun IsNull(self) -> Bool {
+		self.id == 0u32 && self.gen == 0u32
+	}
+
+	/// Returns `true` when this handle is a deferred `CommandBuffer` spawn placeholder.
+	@NoGC
+	@Inline
+	pub fun IsPending(self) -> Bool {
+		self.gen == PENDING_GEN
+	}
+
+	/// Returns `true` for a non-null, non-placeholder entity handle.
+	/// This is a syntactic check only; use `World.IsAlive` to test liveness.
+	@NoGC
+	@Inline
+	pub fun IsValid(self) -> Bool {
+		self.id != 0u32 && self.gen != PENDING_GEN
+	}
+
+	/// Returns `true` when both id and generation match exactly.
+	@NoGC
+	@Inline
+	pub fun Equals(self, other: Entity) -> Bool {
+		self.id == other.id && self.gen == other.gen
+	}
+
+	/// Packs `(id, gen)` into a `U64` with `gen` in the high 32 bits.
+	pub fun Pack(self) -> U64 {
+		self.gen as U64 << 32u64 | self.id as U64
+	}
+
+	/// Formats the handle as `"Entity(id, gen)"`.
+	pub fun ToString(self) -> String {
+		if self.IsNull() { return "Entity.Null" }
+		if self.IsPending() {
+			return "Entity.Pending(" + (self.id as I64).ToString() + ")"
+		}
+		"Entity(" + (self.id as I64).ToString() + ", " + (self.gen as I64).ToString() + ")"
+	}
+}
+
+/// World entity budget configuration.
+pub struct EcsLimits {
+	pub maxEntities: I64 = 10000000
+}
+
+def EcsLimits {
+	/// Returns the default limits (`maxEntities = 10_000_000`).
+	pub fun Default() -> EcsLimits {
+		EcsLimits{ maxEntities: 10000000 }
+	}
+}
+
+/// One deferred operation applied against a world and the buffer's pending spawn table.
+struct DeferredCommand {
+	run: (^World, List[Entity]) -> Unit ! EcsError
+}
+
+/// Boxed mutable state shared by `CommandBuffer` value handles.
+struct CommandState {
+	ops: List[DeferredCommand]
+	pending: List[Entity]
+}
+
+/// Records structural ECS operations and applies them later at a safe point.
+///
+/// `CommandBuffer` is a lightweight value handle over shared boxed state; `New()`
+/// returns a buffer whose `Spawn` placeholders (`Entity.IsPending() == true`) are
+/// resolved by `Add`/`Set`/`Remove`/`Despawn` in FIFO order during `World.Flush`.
+pub struct CommandBuffer {
+	state: ^CommandState
+}
+
+def CommandBuffer {
+	/// Creates an empty command buffer.
+	pub fun New() -> CommandBuffer {
+		CommandBuffer{ state: box CommandState{ ops: []; pending: [] } }
+	}
+
+	/// Number of queued operations not yet applied.
+	pub fun Len(self) -> I64 {
+		self.state.ops.Len()
+	}
+
+	/// Number of deferred spawn placeholders recorded by this buffer.
+	pub fun PendingCount(self) -> I64 {
+		self.state.pending.Len()
+	}
+
+	/// Discards all queued operations and recorded spawn placeholders.
+	pub fun Clear(self) {
+		self.state.ops.Clear()
+		self.state.pending.Clear()
+	}
+
+	/// Queues a deferred spawn and returns a placeholder handle for subsequent commands.
+	pub fun Spawn(self) -> Entity {
+		let token = self.state.pending.Len()
+		self.state.pending.Push(Entity.Null())
+		let placeholder = Entity{ id: token as U32; gen: PENDING_GEN }
+		self.state.ops.Push(DeferredCommand{
+			run: (w: ^World, pending: List[Entity]) => {
+				match w.Spawn() {
+					.Ok(e) => {
+						pending[token] = e
+						.Ok(.())
+					}
+					.Err(err) => {
+						.Err(err)
+					}
+				}
+			}
+		})
+		placeholder
+	}
+
+	/// Queues a deferred despawn. Despawning an already-dead entity is a no-op at apply time.
+	pub fun Despawn(self, e: Entity) {
+		self.state.ops.Push(DeferredCommand{
+			run: (w: ^World, pending: List[Entity]) => {
+				match ResolveDeferred(pending, e) {
+					.Ok(target) => {
+						_ = w.Despawn(target)
+						.Ok(.())
+					}
+					.Err(err) => {
+						.Err(err)
+					}
+				}
+			}
+		})
+	}
+
+	/// Queues a deferred `World.Add` (upsert) for a component value.
+	pub fun Add[T](self, slot: ^Storage[T], e: Entity, value: T) {
+		self.state.ops.Push(DeferredCommand{
+			run: (w: ^World, pending: List[Entity]) => {
+				match ResolveDeferred(pending, e) {
+					.Ok(target) => {
+						w.Add(slot, target, value)
+					}
+					.Err(err) => {
+						.Err(err)
+					}
+				}
+			}
+		})
+	}
+
+	/// Alias for `Add` (upsert semantics).
+	pub fun Set[T](self, slot: ^Storage[T], e: Entity, value: T) {
+		self.Add(slot, e, value)
+	}
+
+	/// Queues a deferred component removal. Removing a missing or dead component is a no-op.
+	pub fun Remove[T](self, slot: ^Storage[T], e: Entity) {
+		self.state.ops.Push(DeferredCommand{
+			run: (w: ^World, pending: List[Entity]) => {
+				match ResolveDeferred(pending, e) {
+					.Ok(target) => {
+						_ = w.Remove(slot, target)
+						.Ok(.())
+					}
+					.Err(err) => {
+						.Err(err)
+					}
+				}
+			}
+		})
+	}
+
+	/// Applies queued operations in FIFO order against `world`.
+	///
+	/// A placeholder must be resolved by an earlier `Spawn` command before use.
+	/// On the first failure, remaining queued operations are discarded, the operation
+	/// queue is cleared, and the structured error is returned. On success the operation
+	/// queue is cleared while the resolved spawn table is retained for `Resolve`.
+	pub fun Apply(self, world: ^World) -> Unit ! EcsError {
+		let pending = self.state.pending
+		let n = self.state.ops.Len()
+		var failure: ?EcsError = .None
+		var i = 0
+		for i < n {
+			match self.state.ops[i].run(world, pending) {
+				.Ok(_) => {}
+				.Err(err) => {
+					failure = .Some(err)
+					break
+				}
+			}
+			i += 1
+		}
+		self.state.ops.Clear()
+		match failure {
+			.Some(err) => .Err(err)
+			.None => .Ok(.())
+		}
+	}
+
+	/// Resolves a deferred spawn placeholder to its real entity after `World.Flush`.
+	/// Non-pending handles are returned unchanged.
+	pub fun Resolve(self, e: Entity) -> ?Entity {
+		if !e.IsPending() { return .Some(e) }
+		let idx = e.id as I64
+		if idx < 0 || idx >= self.state.pending.Len() { return .None }
+		let resolved = self.state.pending[idx]
+		if resolved.IsNull() { return .None }
+		.Some(resolved)
+	}
+}
+
+fun ResolveDeferred(pending: List[Entity], e: Entity) -> Entity ! EcsError {
+	if !e.IsPending() { return .Ok(e) }
+	let idx = e.id as I64
+	if idx < 0 || idx >= pending.Len() {
+		return .Err(EcsError.New(.InvalidConfig, "deferred entity token out of range " + e.ToString()))
+	}
+	let resolved = pending[idx]
+	if resolved.IsNull() {
+		return .Err(EcsError.New(.InvalidConfig, "deferred entity used before its Spawn command: " + e.ToString()))
+	}
+	.Ok(resolved)
+}

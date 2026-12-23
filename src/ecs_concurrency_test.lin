@@ -1,0 +1,134 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-061 / #ISSUE-063. Keep the single
+// 8-coroutine spawn stress in its own early-running test file before allocation-heavy
+// suites so the 0.20.2 race detector shadow does not produce a sequential-reuse false positive.
+@Test
+fun TestConcurrentSharedAndIndependentRace(t: ^testing.Test) {
+	const N: I64 = 64
+	const ITERS: I64 = 200
+	let world = World.New()
+	let pos = Storage[I64].New()
+	let vel = Storage[I64].New()
+	let tag = Storage[I64].New()
+	var i = 0
+	for i < N {
+		let e = world.Spawn() ?? Entity.Null()
+		match world.Add(pos, e, i) {
+			.Ok(_) => {}
+			.Err(_) => t.Fail("race setup pos")
+		}
+		match world.Add(vel, e, i * 3) {
+			.Ok(_) => {}
+			.Err(_) => t.Fail("race setup vel")
+		}
+		if i % 4 == 0 {
+			match world.Add(tag, e, i) {
+				.Ok(_) => {}
+				.Err(_) => t.Fail("race setup tag")
+			}
+		}
+		i += 1
+	}
+	let sumPos = (N - 1) * N / 2
+	let tagCount = (N - 1) / 4 + 1
+	let tasks: List[Task[I64]] = []
+	var s = 1
+	for s <= 8 {
+		tasks.Push(spawn ConcurrentWorker(world, pos, vel, tag, N, ITERS, tagCount, s as I64))
+		s += 1
+	}
+	var k = 0
+	for k < tasks.Len() {
+		let salt = (k + 1) as I64
+		let sharedExpected = ITERS * (sumPos + salt)
+		let localExpected = ITERS * (ITERS - 1) / 2 + ITERS * salt
+		t.Equal(tasks[k].Join(), sharedExpected + localExpected, "concurrent checksum " + k.ToString())
+		k += 1
+	}
+	t.Assert(pos.CheckInvariants() && vel.CheckInvariants() && tag.CheckInvariants(), "race invariants")
+}
+
+fun ConcurrentWorker(sharedWorld: ^World, sharedPos: ^Storage[I64], sharedVel: ^Storage[I64], sharedTag: ^Storage[I64], n: I64, iters: I64, tagCount: I64, salt: I64) -> I64 {
+	// Independent mutable world owned by this coroutine.
+	let localWorld = World.New()
+	let localPos = Storage[I64].New()
+	let localVel = Storage[I64].New()
+	var checksum: I64 = 0
+	var ok = true
+	var iter = 0
+	for iter < iters {
+		// 1) Shared read-only queries over the prebuilt world and component storages.
+		let q2 = sharedWorld.Query2(sharedPos, sharedVel)
+		if q2.Len() != n {
+			ok = false
+		}
+		var i = 0
+		for i < q2.Len() {
+			let e = q2[i]
+			if !sharedWorld.IsAlive(e) {
+				ok = false
+			}
+			match sharedWorld.Get(sharedPos, e) {
+				.Some(v) => {
+					checksum += v
+				}
+				.None => {
+					ok = false
+				}
+			}
+			if !sharedWorld.Has(sharedVel, e) {
+				ok = false
+			}
+			i += 1
+		}
+		let q3 = sharedWorld.Query3(sharedPos, sharedVel, sharedTag)
+		if q3.Len() != tagCount {
+			ok = false
+		}
+		checksum += salt
+
+		// 2) Independent mutable world lifecycle: spawn/add/get/has/despawn/reuse.
+		let le = localWorld.Spawn() ?? Entity.Null()
+		if le.IsNull() {
+			ok = false
+		}
+		match localWorld.Add(localPos, le, iter + salt) {
+			.Ok(_) => {}
+			.Err(_) => {
+				ok = false
+			}
+		}
+		match localWorld.Add(localVel, le, iter * 2) {
+			.Ok(_) => {}
+			.Err(_) => {
+				ok = false
+			}
+		}
+		match localWorld.Get(localPos, le) {
+			.Some(v) => {
+				checksum += v
+			}
+			.None => {
+				ok = false
+			}
+		}
+		if !localWorld.Has(localVel, le) || localWorld.EntityCount() != 1 {
+			ok = false
+		}
+		if !localWorld.Despawn(le) {
+			ok = false
+		}
+		if localWorld.EntityCount() != 0 || localPos.Len() != 0 || localVel.Len() != 0 {
+			ok = false
+		}
+		iter += 1
+	}
+	if ok {
+		checksum
+	} else {
+		-1
+	}
+}

@@ -1,0 +1,283 @@
+//! Generic sparse-set component storage with dense cache-friendly data and generations.
+//!
+//! Layout:
+//! - `denseData: List[T]` stores component values contiguously for cache-friendly iteration.
+//! - `denseEntities: List[Entity]` stores the full `(id, gen)` handle parallel to `denseData`.
+//! - `denseGen: List[U32]` mirrors the generation parallel to `denseData` for O(1) ABA checks.
+//! - `sparse: List[I32]` maps an entity id directly to its dense slot, or `-1` when absent.
+//!
+//! `Get`/`Has`/`Remove`/`Take`/`Insert` compare both id and generation, so a stale handle
+//! from a destroyed entity is rejected even after the id is reused.
+
+/// Dense value storage plus sparse id-to-slot map for one component type.
+pub struct Storage[T] {
+	/// Dense entity handles parallel to `denseData` (read-only; mutate via methods).
+	pub denseEntities: List[Entity]
+	/// Dense component values in cache-friendly slots (read-only; mutate via methods).
+	pub denseData: List[T]
+	/// Dense generation mirror for O(1) ABA checks (read-only; mutate via methods).
+	pub denseGen: List[U32]
+	/// Sparse map: entity id -> dense slot, `-1` when absent (read-only; mutate via methods).
+	pub sparse: List[I32]
+	registered: Bool = false
+}
+
+def[T] Storage[T] {
+	/// Creates an empty storage.
+	pub fun New() -> ^Storage[T] {
+		box Storage[T]{
+			denseEntities: []
+			denseData: []
+			denseGen: []
+			sparse: []
+			registered: false
+		}
+	}
+
+	/// Creates an empty storage with preallocated dense capacity.
+	pub fun WithCapacity(capacity: I64) -> ^Storage[T] {
+		let cap = if capacity > 0 { capacity } else { 0 }
+		box Storage[T]{
+			denseEntities: List[Entity].WithCapacity(cap)
+			denseData: List[T].WithCapacity(cap)
+			denseGen: List[U32].WithCapacity(cap)
+			sparse: List[I32].WithCapacity(cap + 1)
+			registered: false
+		}
+	}
+
+	/// Number of stored components (dense length).
+	@NoGC
+	@Inline
+	pub fun Len(self) -> I64 {
+		self.denseData.Len()
+	}
+
+	/// Returns `true` when no component is stored.
+	@NoGC
+	@Inline
+	pub fun IsEmpty(self) -> Bool {
+		self.denseData.Len() == 0
+	}
+
+	/// Number of allocated sparse slots (highest inserted entity id + 1).
+	pub fun SparseLen(self) -> I64 {
+		self.sparse.Len()
+	}
+
+	/// Returns the dense entity handle list for zero-allocation custom iteration.
+	@NoGC
+	@Inline
+	pub fun DenseEntities(self) -> List[Entity] {
+		self.denseEntities
+	}
+
+	/// Returns the dense data list for zero-allocation custom iteration.
+	@NoGC
+	@Inline
+	pub fun DenseData(self) -> List[T] {
+		self.denseData
+	}
+
+	/// Returns the entity handle stored at dense slot `slot` (`0 <= slot < Len()`).
+	@NoGC
+	@Inline
+	pub fun EntityAt(self, slot: I64) -> Entity {
+		self.denseEntities[slot]
+	}
+
+	/// Returns the component value stored at dense slot `slot` (`0 <= slot < Len()`).
+	@NoGC
+	@Inline
+	pub fun ValueAt(self, slot: I64) -> T {
+		self.denseData[slot]
+	}
+
+	/// Returns the dense slot index for `e`, or `-1` when missing or stale.
+	@NoGC
+	@Inline
+	pub fun DenseIndex(self, e: Entity) -> I64 {
+		let idx = e.id as I64
+		if e.id == 0u32 || e.IsPending() || idx >= self.sparse.Len() { return -1 }
+		let s = self.sparse[idx]
+		if s < 0 { return -1 }
+		let slot = s as I64
+		if slot >= self.denseData.Len() { return -1 }
+		if self.denseGen[slot] != e.gen { return -1 }
+		if !self.denseEntities[slot].Equals(e) { return -1 }
+		slot
+	}
+
+	/// Inserts/overwrites the component for `e`. Returns `.Err(.DeadEntity)` for
+	/// null/pending handles or an older generation than the current occupant; a newer
+	/// generation replaces a stale occupant lazily in place.
+	pub fun Insert(var self, e: Entity, value: T) -> Unit ! EcsError {
+		if e.IsNull() || e.IsPending() {
+			return .Err(EcsError.New(.DeadEntity, "cannot insert component for invalid entity " + e.ToString()))
+		}
+		let idx = e.id as I64
+		for self.sparse.Len() <= idx {
+			self.sparse.Push(-1)
+		}
+		let s = self.sparse[idx]
+		if s >= 0 {
+			let slot = s as I64
+			if slot < self.denseData.Len() {
+				let current = self.denseEntities[slot]
+				if current.Equals(e) {
+					self.denseData[slot] = value
+					return .Ok(.())
+				}
+				if e.gen > current.gen {
+					self.denseData[slot] = value
+					self.denseEntities[slot] = e
+					self.denseGen[slot] = e.gen
+					return .Ok(.())
+				}
+				return .Err(EcsError.New(.DeadEntity, "stale entity generation " + e.ToString()))
+			}
+		}
+		let slot = self.denseData.Len()
+		self.denseData.Push(value)
+		self.denseEntities.Push(e)
+		self.denseGen.Push(e.gen)
+		self.sparse[idx] = slot as I32
+		.Ok(.())
+	}
+
+	/// Alias for `Insert` (upsert with generation validation).
+	pub fun Set(var self, e: Entity, value: T) -> Unit ! EcsError {
+		self.Insert(e, value)
+	}
+
+	/// Returns the component for `e` when both id and generation match.
+	@NoGC
+	@Inline
+	pub fun Get(self, e: Entity) -> ?T {
+		let slot = self.DenseIndex(e)
+		if slot < 0 { return .None }
+		self.denseData.Get(slot)
+	}
+
+	/// Fallible lookup with structured diagnostics (missing/dead -> `.DeadEntity`).
+	pub fun TryGet(self, e: Entity) -> T ! EcsError {
+		if e.IsNull() || e.IsPending() {
+			return .Err(EcsError.New(.DeadEntity, "invalid entity handle " + e.ToString()))
+		}
+		let slot = self.DenseIndex(e)
+		if slot < 0 {
+			return .Err(EcsError.New(.DeadEntity, "no component for " + e.ToString()))
+		}
+		.Ok(self.denseData[slot])
+	}
+
+	/// Returns `true` when `e` (id and generation) owns a component.
+	@NoGC
+	@Inline
+	pub fun Has(self, e: Entity) -> Bool {
+		self.DenseIndex(e) >= 0
+	}
+
+	/// Swap-removes the component for `e`; returns `true` only when it existed.
+	pub fun Remove(var self, e: Entity) -> Bool {
+		let slot = self.DenseIndex(e)
+		if slot < 0 { return false }
+		self.RemoveSlot(slot, e.id)
+		true
+	}
+
+	/// Swap-removes and returns the component for `e`.
+	pub fun Take(var self, e: Entity) -> ?T {
+		let slot = self.DenseIndex(e)
+		if slot < 0 { return .None }
+		let value = self.denseData[slot]
+		self.RemoveSlot(slot, e.id)
+		.Some(value)
+	}
+
+	/// Removes all components and resets the sparse array.
+	pub fun Clear(var self) {
+		self.denseEntities.Clear()
+		self.denseData.Clear()
+		self.denseGen.Clear()
+		self.sparse.Clear()
+	}
+
+	/// Returns a snapshot list of stored entity handles in dense order.
+	pub fun Entities(self) -> List[Entity] {
+		let out: List[Entity] = []
+		let n = self.denseEntities.Len()
+		var i = 0
+		for i < n {
+			out.Push(self.denseEntities[i])
+			i += 1
+		}
+		out
+	}
+
+	/// Calls `f(entity, value)` for every dense entry.
+	pub fun ForEach(self, f: (Entity, T) -> Unit) {
+		let n = self.denseData.Len()
+		var i = 0
+		for i < n {
+			f(self.denseEntities[i], self.denseData[i])
+			i += 1
+		}
+	}
+
+	/// Claims the one-time world cleanup registration flag for this storage.
+	/// Returns `true` only for the first caller.
+	pub fun ClaimRegistration(var self) -> Bool {
+		if self.registered { return false }
+		self.registered = true
+		true
+	}
+
+	/// Verifies the dense/sparse/generation consistency invariants.
+	pub fun CheckInvariants(self) -> Bool {
+		let n = self.denseData.Len()
+		if n != self.denseEntities.Len() || n != self.denseGen.Len() { return false }
+		var i = 0
+		for i < n {
+			let e = self.denseEntities[i]
+			if e.id == 0u32 || e.IsPending() { return false }
+			let idx = e.id as I64
+			if idx < 0 || idx >= self.sparse.Len() { return false }
+			if self.sparse[idx] != i as I32 { return false }
+			if self.denseGen[i] != e.gen { return false }
+			i += 1
+		}
+		var refs: I64 = 0
+		let sn = self.sparse.Len()
+		var j = 0
+		for j < sn {
+			let s = self.sparse[j]
+			if s >= 0 {
+				let slot = s as I64
+				if slot >= n { return false }
+				if self.denseEntities[slot].id != j as U32 { return false }
+				refs += 1
+			}
+			j += 1
+		}
+		refs == n
+	}
+
+	/// Swap-removes dense slot `slot` and patches the sparse entry for its entity id.
+	fun RemoveSlot(var self, slot: I64, entityId: U32) {
+		let last = self.denseData.Len() - 1
+		if slot != last {
+			let movedValue = self.denseData[last]
+			let movedEntity = self.denseEntities[last]
+			let movedGen = self.denseGen[last]
+			self.denseData[slot] = movedValue
+			self.denseEntities[slot] = movedEntity
+			self.denseGen[slot] = movedGen
+			self.sparse[movedEntity.id as I64] = slot as I32
+		}
+		_ = self.denseData.Pop()
+		_ = self.denseEntities.Pop()
+		_ = self.denseGen.Pop()
+		self.sparse[entityId as I64] = -1
+	}
+}
