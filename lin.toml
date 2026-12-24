@@ -1,6 +1,6 @@
 [package]
 name = "ecs"
-version = "0.1.1"
+version = "0.1.2"
 entry = "src"
 lin = ">=0.21.0"
 description = "Pure-Lin zero-dependency Entity Component System with generational sparse-set component storage, deferred CommandBuffer, and deterministic queries."

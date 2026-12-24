@@ -1,0 +1,165 @@
+//! Example: minimal arcade world demonstrating generational entities,
+//! sparse-set component storage, queries, and deferred `CommandBuffer` flushes.
+
+import ecs
+
+struct Position {
+	x: F64
+	y: F64
+}
+
+struct Velocity {
+	vx: F64
+	vy: F64
+}
+
+struct Health {
+	hp: I64
+}
+
+struct Tag {
+	kind: String
+}
+
+fun MustSpawn(world: ^ecs.World) -> ecs.Entity ! ecs.EcsError {
+	world.Spawn()
+}
+
+fun RunSimulation() -> Result[String, ecs.EcsError] {
+	let world = ecs.World.New()
+
+	let positions: ^ecs.Storage[Position] = ecs.Storage[Position].New()
+	let velocities: ^ecs.Storage[Velocity] = ecs.Storage[Velocity].New()
+	let healths: ^ecs.Storage[Health] = ecs.Storage[Health].New()
+	let tags: ^ecs.Storage[Tag] = ecs.Storage[Tag].New()
+
+	world.Register(positions)
+	world.Register(velocities)
+	world.Register(healths)
+	world.Register(tags)
+
+	// Spawn player.
+	let player = try MustSpawn(world)
+	try world.Add(positions, player, Position{ x: 0.0; y: 0.0 })
+	try world.Add(velocities, player, Velocity{ vx: 2.0; vy: 0.5 })
+	try world.Add(healths, player, Health{ hp: 100 })
+	try world.Add(tags, player, Tag{ kind: "player" })
+
+	// Spawn 3 enemies.
+	let e1 = try MustSpawn(world)
+	let e2 = try MustSpawn(world)
+	let e3 = try MustSpawn(world)
+	try world.Add(positions, e1, Position{ x: 10.0; y: 1.0 })
+	try world.Add(velocities, e1, Velocity{ vx: -1.0; vy: 0.0 })
+	try world.Add(healths, e1, Health{ hp: 30 })
+	try world.Add(tags, e1, Tag{ kind: "enemy" })
+
+	try world.Add(positions, e2, Position{ x: 20.0; y: 2.0 })
+	try world.Add(velocities, e2, Velocity{ vx: -0.5; vy: 0.0 })
+	try world.Add(healths, e2, Health{ hp: 0 })
+	try world.Add(tags, e2, Tag{ kind: "enemy" })
+
+	try world.Add(positions, e3, Position{ x: 30.0; y: 3.0 })
+	try world.Add(velocities, e3, Velocity{ vx: -1.5; vy: 0.0 })
+	try world.Add(healths, e3, Health{ hp: 50 })
+	try world.Add(tags, e3, Tag{ kind: "enemy" })
+
+	// Spawn 2 static pickups (no Velocity component).
+	let p1 = try MustSpawn(world)
+	let p2 = try MustSpawn(world)
+	try world.Add(positions, p1, Position{ x: 4.0; y: 1.0 })
+	try world.Add(tags, p1, Tag{ kind: "coin" })
+	try world.Add(positions, p2, Position{ x: 8.0; y: 2.0 })
+	try world.Add(tags, p2, Tag{ kind: "coin" })
+
+	// Step movement system for 5 fixed ticks.
+	var tick = 0
+	for tick < 5 {
+		let movers = world.Query2(positions, velocities)
+		var i = 0
+		for i < movers.Len() {
+			let ent = movers[i]
+			if let .Some(pos) = world.Get(positions, ent) {
+				if let .Some(vel) = world.Get(velocities, ent) {
+					try world.Set(positions, ent, Position{ x: pos.x + vel.vx; y: pos.y + vel.vy })
+				}
+			}
+			i += 1
+		}
+		tick += 1
+	}
+
+	// Verify player moved 5 * (2.0, 0.5) = (10.0, 2.5).
+	match world.Get(positions, player) {
+		.Some(p) => {
+			if p.x != 10.0 || p.y != 2.5 {
+				return .Err(ecs.EcsError.New(.InvalidConfig, "unexpected player position"))
+			}
+		}
+		.None => {
+			return .Err(ecs.EcsError.New(.DeadEntity, "player missing position"))
+		}
+	}
+
+	// Queue structural updates safely during iteration using CommandBuffer:
+	// despawn defeated entities first so the subsequent deferred spawn recycles the freed slot.
+	var cmd = ecs.CommandBuffer.New()
+	let withHp = world.Query2(healths, tags)
+	var j = 0
+	for j < withHp.Len() {
+		let ent = withHp[j]
+		if let .Some(h) = world.Get(healths, ent) {
+			if h.hp <= 0 {
+				cmd.Despawn(ent)
+			}
+		}
+		j += 1
+	}
+
+	let wave2 = cmd.Spawn()
+	cmd.Add(positions, wave2, Position{ x: 40.0; y: 0.0 })
+	cmd.Add(velocities, wave2, Velocity{ vx: -2.0; vy: 0.0 })
+	cmd.Add(healths, wave2, Health{ hp: 40 })
+	cmd.Add(tags, wave2, Tag{ kind: "enemy" })
+
+	try world.Flush(var cmd)
+
+	// Old defeated handle must be dead; deferred spawn placeholder resolves cleanly.
+	if world.IsAlive(e2) {
+		return .Err(ecs.EcsError.New(.InvalidConfig, "defeated entity should be despawned"))
+	}
+	let realWave2 = match cmd.Resolve(wave2) {
+		.Some(e) => e
+		.None => {
+			return .Err(ecs.EcsError.New(.DeadEntity, "failed to resolve deferred spawn"))
+		}
+	}
+	if !world.IsAlive(realWave2) || !world.Has(positions, realWave2) {
+		return .Err(ecs.EcsError.New(.InvalidConfig, "resolved wave2 entity missing components"))
+	}
+
+	// Verify alive count: player + e1 + e3 + p1 + p2 + realWave2 = 6.
+	let alive = world.EntityCount()
+	let movCount = world.Query2(positions, velocities).Len()
+	let statCount = positions.Len() - movCount
+	if alive != 6 || movCount != 4 || statCount != 2 {
+		return .Err(ecs.EcsError.New(.InvalidConfig, "unexpected entity counts"))
+	}
+
+	// Confirm reused entity id has a newer generation than e2.
+	let recycled = realWave2.id == e2.id && realWave2.gen != e2.gen
+	.Ok("arcade_world ok: alive=${alive} movers=${movCount} pickups=${statCount} recycled=${recycled} player=(10.0,2.5)")
+}
+
+pub fun Main() -> I64 {
+	match RunSimulation() {
+		.Ok(summary) => {
+			Println(summary)
+			0
+		}
+		.Err(e) => {
+			Println("arcade_world error: " + e.ToString())
+			1
+		}
+	}
+}
