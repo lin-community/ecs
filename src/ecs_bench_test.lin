@@ -192,3 +192,96 @@ fun BenchCommandBufferApply1k(b: ^testing.Bench) {
 		b.Keep((world.Get(pos, entities[0]) ?? -1) + world.EntityCount())
 	})
 }
+
+@Bench
+fun BenchQuery2IntoSparse100k(b: ^testing.Bench) {
+	const N: I64 = 100_000
+	let posA = Storage[I64].New()
+	let velA = Storage[I64].New()
+	let posB = Storage[I64].New()
+	let velB = Storage[I64].New()
+	var i = 0
+	for i < N {
+		let e = Entity{ id: i as U32 + 1u32; gen: 1u32 }
+		_ = posA.Insert(e, i)
+		_ = posB.Insert(e, i * 2)
+		if i % 4 == 0 {
+			_ = velA.Insert(e, i)
+		}
+		if i % 3 == 0 {
+			_ = velB.Insert(e, i)
+		}
+		i += 1
+	}
+	let out = box List[Entity].WithCapacity(N)
+	let flip = box (0 as I64)
+	b.Iter(() => {
+		*flip = 1 - *flip
+		if *flip == 0 {
+			Query2Into(posA, velA, var *out)
+		} else {
+			Query2Into(posB, velB, var *out)
+		}
+		b.Keep((*out).Len())
+	})
+}
+
+@Bench
+fun BenchComponentBatchApply1k(b: ^testing.Bench) {
+	const N: I64 = 1_000
+	let world = World.New()
+	let pos = Storage[I64].WithCapacity(N)
+	let entities: List[Entity] = List[Entity].WithCapacity(N)
+	var i = 0
+	for i < N {
+		let e = world.Spawn() ?? Entity.Null()
+		entities.Push(e)
+		_ = world.Add(pos, e, i)
+		i += 1
+	}
+	let batch = ComponentBatch[I64].WithCapacity(pos, N)
+	let counter = box (0 as I64)
+	b.Iter(() => {
+		*counter = *counter + 1
+		let base = *counter * 7
+		batch.Clear()
+		var k = 0
+		for k < N {
+			batch.Add(entities[k], base + k)
+			k += 1
+		}
+		match batch.Apply(world) {
+			.Ok(_) => {}
+			.Err(_) => b.Keep(-1)
+		}
+		b.Keep(world.Get(pos, entities[0]) ?? -1)
+	})
+}
+
+@Bench
+fun BenchCommandBufferSpawnDespawn1k(b: ^testing.Bench) {
+	const N: I64 = 1_000
+	let world = World.New()
+	_ = world.Reserve(N)
+	let cb = box CommandBuffer.WithCapacity(N * 2)
+	let spawned: List[Entity] = List[Entity].WithCapacity(N)
+	b.Iter(() => {
+		(*cb).Clear()
+		spawned.Clear()
+		var k = 0
+		for k < N {
+			spawned.Push((*cb).Spawn())
+			k += 1
+		}
+		k = 0
+		for k < N {
+			(*cb).Despawn(spawned[k])
+			k += 1
+		}
+		match world.Flush(var *cb) {
+			.Ok(_) => {}
+			.Err(_) => b.Keep(-1)
+		}
+		b.Keep(world.EntityCount())
+	})
+}

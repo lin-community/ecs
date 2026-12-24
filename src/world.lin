@@ -236,9 +236,9 @@ def World {
 		cmd.Apply(self)
 	}
 
-	/// Returns alive entities owning a component in `sa` in storage dense order.
-	pub fun Query1[T](self, sa: ^Storage[T]) -> List[Entity] {
-		var out: List[Entity] = []
+	/// Clears `out` and writes alive entities owning a component in `sa` in dense order.
+	pub fun Query1Into[T](self, sa: ^Storage[T], var out: List[Entity]) {
+		out.Clear()
 		let n = sa.Len()
 		var i = 0
 		for i < n {
@@ -248,41 +248,111 @@ def World {
 			}
 			i += 1
 		}
+	}
+
+	/// Returns alive entities owning a component in `sa` in storage dense order.
+	pub fun Query1[T](self, sa: ^Storage[T]) -> List[Entity] {
+		var out = List[Entity].WithCapacity(sa.Len())
+		self.Query1Into(sa, var out)
 		out
+	}
+
+	/// Clears `out` and writes alive entities owning components in both storages
+	/// in driver storage dense order (`O(min(|A|, |B|))` membership probes).
+	pub fun Query2Into[A, B](self, sa: ^Storage[A], sb: ^Storage[B], var out: List[Entity]) {
+		out.Clear()
+		if sa.Len() <= sb.Len() {
+			let ents = sa.DenseEntities()
+			let n = ents.Len()
+			var i = 0
+			for i < n {
+				let e = ents[i]
+				if self.IsAlive(e) && sb.Has(e) {
+					out.Push(e)
+				}
+				i += 1
+			}
+		} else {
+			let ents = sb.DenseEntities()
+			let n = ents.Len()
+			var i = 0
+			for i < n {
+				let e = ents[i]
+				if self.IsAlive(e) && sa.Has(e) {
+					out.Push(e)
+				}
+				i += 1
+			}
+		}
 	}
 
 	/// Returns alive entities owning components in both storages in driver storage dense order.
 	/// The smaller storage drives iteration (`O(min(|A|, |B|))` membership probes).
 	pub fun Query2[A, B](self, sa: ^Storage[A], sb: ^Storage[B]) -> List[Entity] {
-		let raw = Query2Impl[A, B](sa, sb)
-		var out: List[Entity] = []
-		let n = raw.Len()
-		var i = 0
-		for i < n {
-			let e = raw[i]
-			if self.IsAlive(e) {
-				out.Push(e)
-			}
-			i += 1
-		}
+		var out = List[Entity].WithCapacity(Min2(sa.Len(), sb.Len()))
+		self.Query2Into(sa, sb, var out)
 		out
+	}
+
+	/// Clears `out` and writes alive entities owning components in all three storages
+	/// in driver storage dense order (`O(min(|A|, |B|, |C|))` membership probes).
+	pub fun Query3Into[A, B, C](self, sa: ^Storage[A], sb: ^Storage[B], sc: ^Storage[C], var out: List[Entity]) {
+		out.Clear()
+		let la = sa.Len()
+		let lb = sb.Len()
+		let lc = sc.Len()
+		if la <= lb && la <= lc {
+			let ents = sa.DenseEntities()
+			var i = 0
+			for i < la {
+				let e = ents[i]
+				if self.IsAlive(e) && sb.Has(e) && sc.Has(e) {
+					out.Push(e)
+				}
+				i += 1
+			}
+		} else if lb <= lc {
+			let ents = sb.DenseEntities()
+			var i = 0
+			for i < lb {
+				let e = ents[i]
+				if self.IsAlive(e) && sa.Has(e) && sc.Has(e) {
+					out.Push(e)
+				}
+				i += 1
+			}
+		} else {
+			let ents = sc.DenseEntities()
+			var i = 0
+			for i < lc {
+				let e = ents[i]
+				if self.IsAlive(e) && sa.Has(e) && sb.Has(e) {
+					out.Push(e)
+				}
+				i += 1
+			}
+		}
 	}
 
 	/// Returns alive entities owning components in all three storages in driver storage dense order.
 	/// The smallest storage drives iteration (`O(min(|A|, |B|, |C|))` membership probes).
 	pub fun Query3[A, B, C](self, sa: ^Storage[A], sb: ^Storage[B], sc: ^Storage[C]) -> List[Entity] {
-		let raw = Query3Impl[A, B, C](sa, sb, sc)
-		var out: List[Entity] = []
-		let n = raw.Len()
+		var out = List[Entity].WithCapacity(Min3(sa.Len(), sb.Len(), sc.Len()))
+		self.Query3Into(sa, sb, sc, var out)
+		out
+	}
+
+	/// Queue-free zero-allocation callback iteration over alive entities with one component.
+	pub fun ForEach1[T](self, sa: ^Storage[T], f: (Entity, T) -> Unit) {
+		let n = sa.Len()
 		var i = 0
 		for i < n {
-			let e = raw[i]
+			let e = sa.EntityAt(i)
 			if self.IsAlive(e) {
-				out.Push(e)
+				f(e, sa.denseData[i])
 			}
 			i += 1
 		}
-		out
 	}
 
 	/// Queue-free zero-allocation callback iteration over alive entities with two components.
@@ -292,11 +362,10 @@ def World {
 			var i = 0
 			for i < n {
 				let e = sa.EntityAt(i)
-				if self.IsAlive(e) && sb.Has(e) {
-					let a = sa.denseData[i]
+				if self.IsAlive(e) {
 					match sb.Get(e) {
 						.Some(b) => {
-							f(e, a, b)
+							f(e, sa.denseData[i], b)
 						}
 						.None => {}
 					}
@@ -308,11 +377,75 @@ def World {
 			var i = 0
 			for i < n {
 				let e = sb.EntityAt(i)
-				if self.IsAlive(e) && sa.Has(e) {
-					let b = sb.denseData[i]
+				if self.IsAlive(e) {
 					match sa.Get(e) {
 						.Some(a) => {
-							f(e, a, b)
+							f(e, a, sb.denseData[i])
+						}
+						.None => {}
+					}
+				}
+				i += 1
+			}
+		}
+	}
+
+	/// Queue-free zero-allocation callback iteration over alive entities with three components.
+	pub fun ForEach3[A, B, C](self, sa: ^Storage[A], sb: ^Storage[B], sc: ^Storage[C], f: (Entity, A, B, C) -> Unit) {
+		let la = sa.Len()
+		let lb = sb.Len()
+		let lc = sc.Len()
+		if la <= lb && la <= lc {
+			var i = 0
+			for i < la {
+				let e = sa.EntityAt(i)
+				if self.IsAlive(e) {
+					match sb.Get(e) {
+						.Some(b) => {
+							match sc.Get(e) {
+								.Some(c) => {
+									f(e, sa.denseData[i], b, c)
+								}
+								.None => {}
+							}
+						}
+						.None => {}
+					}
+				}
+				i += 1
+			}
+		} else if lb <= lc {
+			var i = 0
+			for i < lb {
+				let e = sb.EntityAt(i)
+				if self.IsAlive(e) {
+					match sa.Get(e) {
+						.Some(a) => {
+							match sc.Get(e) {
+								.Some(c) => {
+									f(e, a, sb.denseData[i], c)
+								}
+								.None => {}
+							}
+						}
+						.None => {}
+					}
+				}
+				i += 1
+			}
+		} else {
+			var i = 0
+			for i < lc {
+				let e = sc.EntityAt(i)
+				if self.IsAlive(e) {
+					match sa.Get(e) {
+						.Some(a) => {
+							match sb.Get(e) {
+								.Some(b) => {
+									f(e, a, b, sc.denseData[i])
+								}
+								.None => {}
+							}
 						}
 						.None => {}
 					}
@@ -383,120 +516,6 @@ def World {
 					}
 				}
 				.None => {}
-			}
-			i += 1
-		}
-	}
-}
-
-/// Pure storage intersection query: alive-independent, uses the smaller storage as driver.
-pub fun Query2[A, B](sa: ^Storage[A], sb: ^Storage[B]) -> List[Entity] {
-	Query2Impl[A, B](sa, sb)
-}
-
-fun Query2Impl[A, B](sa: ^Storage[A], sb: ^Storage[B]) -> List[Entity] {
-	var out: List[Entity] = []
-	if sa.Len() <= sb.Len() {
-		let ents = sa.DenseEntities()
-		let n = ents.Len()
-		var i = 0
-		for i < n {
-			let e = ents[i]
-			if sb.Has(e) {
-				out.Push(e)
-			}
-			i += 1
-		}
-	} else {
-		let ents = sb.DenseEntities()
-		let n = ents.Len()
-		var i = 0
-		for i < n {
-			let e = ents[i]
-			if sa.Has(e) {
-				out.Push(e)
-			}
-			i += 1
-		}
-	}
-	out
-}
-
-/// Pure storage triple-intersection query: uses the smallest storage as driver.
-pub fun Query3[A, B, C](sa: ^Storage[A], sb: ^Storage[B], sc: ^Storage[C]) -> List[Entity] {
-	Query3Impl[A, B, C](sa, sb, sc)
-}
-
-fun Query3Impl[A, B, C](sa: ^Storage[A], sb: ^Storage[B], sc: ^Storage[C]) -> List[Entity] {
-	var out: List[Entity] = []
-	let la = sa.Len()
-	let lb = sb.Len()
-	let lc = sc.Len()
-	if la <= lb && la <= lc {
-		let ents = sa.DenseEntities()
-		var i = 0
-		for i < la {
-			let e = ents[i]
-			if sb.Has(e) && sc.Has(e) {
-				out.Push(e)
-			}
-			i += 1
-		}
-	} else if lb <= lc {
-		let ents = sb.DenseEntities()
-		var i = 0
-		for i < lb {
-			let e = ents[i]
-			if sa.Has(e) && sc.Has(e) {
-				out.Push(e)
-			}
-			i += 1
-		}
-	} else {
-		let ents = sc.DenseEntities()
-		var i = 0
-		for i < lc {
-			let e = ents[i]
-			if sa.Has(e) && sb.Has(e) {
-				out.Push(e)
-			}
-			i += 1
-		}
-	}
-	out
-}
-
-/// Zero-allocation callback iteration over all entities shared by two storages.
-pub fun ForEach2[A, B](sa: ^Storage[A], sb: ^Storage[B], f: (Entity, A, B) -> Unit) {
-	if sa.Len() <= sb.Len() {
-		let n = sa.Len()
-		var i = 0
-		for i < n {
-			let e = sa.EntityAt(i)
-			if sb.Has(e) {
-				let a = sa.denseData[i]
-				match sb.Get(e) {
-					.Some(b) => {
-						f(e, a, b)
-					}
-					.None => {}
-				}
-			}
-			i += 1
-		}
-	} else {
-		let n = sb.Len()
-		var i = 0
-		for i < n {
-			let e = sb.EntityAt(i)
-			if sa.Has(e) {
-				let b = sb.denseData[i]
-				match sa.Get(e) {
-					.Some(a) => {
-						f(e, a, b)
-					}
-					.None => {}
-				}
 			}
 			i += 1
 		}

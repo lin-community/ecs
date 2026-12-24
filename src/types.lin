@@ -78,13 +78,15 @@ def EcsLimits {
 }
 
 /// One deferred operation applied against a world and the buffer's pending spawn table.
-struct DeferredCommand {
-	run: (^World, List[Entity]) -> Unit ! EcsError
+enum CommandOp {
+	Spawn(I64)
+	Despawn(Entity)
+	Custom((^World, List[Entity]) -> Unit ! EcsError)
 }
 
 /// Boxed mutable state shared by `CommandBuffer` value handles.
 struct CommandState {
-	ops: List[DeferredCommand]
+	ops: List[CommandOp]
 	pending: List[Entity]
 }
 
@@ -101,6 +103,17 @@ def CommandBuffer {
 	/// Creates an empty command buffer.
 	pub fun New() -> CommandBuffer {
 		CommandBuffer{ state: box CommandState{ ops: []; pending: [] } }
+	}
+
+	/// Creates an empty command buffer with preallocated capacity for queued ops and spawns.
+	pub fun WithCapacity(cap: I64) -> CommandBuffer {
+		let n = if cap > 0 { cap } else { 0 }
+		CommandBuffer{
+			state: box CommandState{
+				ops: List[CommandOp].WithCapacity(n)
+				pending: List[Entity].WithCapacity(n)
+			}
+		}
 	}
 
 	/// Number of queued operations not yet applied.
@@ -124,53 +137,23 @@ def CommandBuffer {
 		let token = self.state.pending.Len()
 		self.state.pending.Push(Entity.Null())
 		let placeholder = Entity{ id: token as U32; gen: PENDING_GEN }
-		self.state.ops.Push(DeferredCommand{
-			run: (w: ^World, pending: List[Entity]) => {
-				match w.Spawn() {
-					.Ok(e) => {
-						pending[token] = e
-						.Ok(.())
-					}
-					.Err(err) => {
-						.Err(err)
-					}
-				}
-			}
-		})
+		self.state.ops.Push(.Spawn(token))
 		placeholder
 	}
 
 	/// Queues a deferred despawn. Despawning an already-dead entity is a no-op at apply time.
 	pub fun Despawn(self, e: Entity) {
-		self.state.ops.Push(DeferredCommand{
-			run: (w: ^World, pending: List[Entity]) => {
-				match ResolveDeferred(pending, e) {
-					.Ok(target) => {
-						_ = w.Despawn(target)
-						.Ok(.())
-					}
-					.Err(err) => {
-						.Err(err)
-					}
-				}
-			}
-		})
+		self.state.ops.Push(.Despawn(e))
 	}
 
 	/// Queues a deferred `World.Add` (upsert) for a component value.
 	pub fun Add[T](self, slot: ^Storage[T], e: Entity, value: T) {
-		self.state.ops.Push(DeferredCommand{
-			run: (w: ^World, pending: List[Entity]) => {
-				match ResolveDeferred(pending, e) {
-					.Ok(target) => {
-						w.Add(slot, target, value)
-					}
-					.Err(err) => {
-						.Err(err)
-					}
-				}
+		self.state.ops.Push(.Custom((w: ^World, pending: List[Entity]) => {
+			match ResolveDeferred(pending, e) {
+				.Ok(target) => w.Add(slot, target, value)
+				.Err(err) => .Err(err)
 			}
-		})
+		}))
 	}
 
 	/// Alias for `Add` (upsert semantics).
@@ -180,19 +163,15 @@ def CommandBuffer {
 
 	/// Queues a deferred component removal. Removing a missing or dead component is a no-op.
 	pub fun Remove[T](self, slot: ^Storage[T], e: Entity) {
-		self.state.ops.Push(DeferredCommand{
-			run: (w: ^World, pending: List[Entity]) => {
-				match ResolveDeferred(pending, e) {
-					.Ok(target) => {
-						_ = w.Remove(slot, target)
-						.Ok(.())
-					}
-					.Err(err) => {
-						.Err(err)
-					}
+		self.state.ops.Push(.Custom((w: ^World, pending: List[Entity]) => {
+			match ResolveDeferred(pending, e) {
+				.Ok(target) => {
+					_ = w.Remove(slot, target)
+					.Ok(.())
 				}
+				.Err(err) => .Err(err)
 			}
-		})
+		}))
 	}
 
 	/// Applies queued operations in FIFO order against `world`.
@@ -207,11 +186,37 @@ def CommandBuffer {
 		var failure: ?EcsError = .None
 		var i = 0
 		for i < n {
-			match self.state.ops[i].run(world, pending) {
-				.Ok(_) => {}
-				.Err(err) => {
-					failure = .Some(err)
-					break
+			match self.state.ops[i] {
+				.Spawn(token) => {
+					match world.Spawn() {
+						.Ok(e) => {
+							pending[token] = e
+						}
+						.Err(err) => {
+							failure = .Some(err)
+							break
+						}
+					}
+				}
+				.Despawn(e) => {
+					match ResolveDeferred(pending, e) {
+						.Ok(target) => {
+							_ = world.Despawn(target)
+						}
+						.Err(err) => {
+							failure = .Some(err)
+							break
+						}
+					}
+				}
+				.Custom(run) => {
+					match run(world, pending) {
+						.Ok(_) => {}
+						.Err(err) => {
+							failure = .Some(err)
+							break
+						}
+					}
 				}
 			}
 			i += 1
@@ -232,6 +237,158 @@ def CommandBuffer {
 		let resolved = self.state.pending[idx]
 		if resolved.IsNull() { return .None }
 		.Some(resolved)
+	}
+}
+
+/// Boxed mutable state shared by `ComponentBatch[T]` value handles.
+struct ComponentBatchState[T] {
+	slot: ^Storage[T]
+	entities: List[Entity]
+	isAdd: List[Bool]
+	values: List[T]
+}
+
+/// Zero-closure generic batch writer for a single component `Storage[T]`.
+///
+/// Records `Add` and `Remove` operations without allocating heap closures and
+/// applies them in FIFO order via `Apply` or `ApplyResolved` (which resolves
+/// `CommandBuffer.Spawn()` placeholder handles). Steady-state reuse performs
+/// `0 B / 0 allocs`.
+pub struct ComponentBatch[T] {
+	state: ^ComponentBatchState[T]
+}
+
+def[T] ComponentBatch[T] {
+	/// Creates an empty component batch targeting `slot`.
+	pub fun New(slot: ^Storage[T]) -> ComponentBatch[T] {
+		ComponentBatch[T]{
+			state: box ComponentBatchState[T]{
+				slot: slot
+				entities: []
+				isAdd: []
+				values: []
+			}
+		}
+	}
+
+	/// Creates an empty component batch targeting `slot` with preallocated capacity.
+	pub fun WithCapacity(slot: ^Storage[T], cap: I64) -> ComponentBatch[T] {
+		let n = if cap > 0 { cap } else { 0 }
+		ComponentBatch[T]{
+			state: box ComponentBatchState[T]{
+				slot: slot
+				entities: List[Entity].WithCapacity(n)
+				isAdd: List[Bool].WithCapacity(n)
+				values: List[T].WithCapacity(n)
+			}
+		}
+	}
+
+	/// Queues an upsert (`World.Add`) for `e` with `value` without allocating closures.
+	pub fun Add(self, e: Entity, value: T) {
+		self.state.entities.Push(e)
+		self.state.isAdd.Push(true)
+		self.state.values.Push(value)
+	}
+
+	/// Queues a removal (`World.Remove`) for `e` without allocating closures.
+	pub fun Remove(self, e: Entity) {
+		self.state.entities.Push(e)
+		self.state.isAdd.Push(false)
+	}
+
+	/// Number of queued operations not yet applied.
+	@NoGC
+	@Inline
+	pub fun Len(self) -> I64 {
+		self.state.entities.Len()
+	}
+
+	/// Discards all queued operations while retaining backing list capacities.
+	pub fun Clear(self) {
+		self.state.entities.Clear()
+		self.state.isAdd.Clear()
+		self.state.values.Clear()
+	}
+
+	/// Applies queued operations in FIFO order against `world` and clears the batch.
+	///
+	/// Pending spawn placeholders are rejected with `.InvalidConfig`; dead or stale
+	/// entities on `Add` fail with `.DeadEntity`. `Remove` on missing/dead entities
+	/// is a no-op.
+	pub fun Apply(self, world: ^World) -> Unit ! EcsError {
+		let state = self.state
+		let slot = state.slot
+		let n = state.entities.Len()
+		var vi = 0
+		var failure: ?EcsError = .None
+		var i = 0
+		for i < n {
+			let e = state.entities[i]
+			if e.IsPending() {
+				failure = .Some(EcsError.New(.InvalidConfig, "deferred entity requires ApplyResolved: " + e.ToString()))
+				break
+			}
+			if state.isAdd[i] {
+				let val = state.values[vi]
+				vi += 1
+				match world.Add(slot, e, val) {
+					.Ok(_) => {}
+					.Err(err) => {
+						failure = .Some(err)
+						break
+					}
+				}
+			} else {
+				_ = world.Remove(slot, e)
+			}
+			i += 1
+		}
+		self.Clear()
+		match failure {
+			.Some(err) => .Err(err)
+			.None => .Ok(.())
+		}
+	}
+
+	/// Applies queued operations in FIFO order, resolving `CommandBuffer.Spawn()`
+	/// placeholders through `cmdBuf`, then clears the batch.
+	pub fun ApplyResolved(self, world: ^World, cmdBuf: CommandBuffer) -> Unit ! EcsError {
+		let state = self.state
+		let slot = state.slot
+		let pending = cmdBuf.state.pending
+		let n = state.entities.Len()
+		var vi = 0
+		var failure: ?EcsError = .None
+		var i = 0
+		for i < n {
+			let target = match ResolveDeferred(pending, state.entities[i]) {
+				.Ok(e) => e
+				.Err(err) => {
+					failure = .Some(err)
+					break
+				}
+			}
+			if state.isAdd[i] {
+				let val = state.values[vi]
+				vi += 1
+				match world.Add(slot, target, val) {
+					.Ok(_) => {}
+					.Err(err) => {
+						failure = .Some(err)
+						break
+					}
+				}
+			} else {
+				_ = world.Remove(slot, target)
+			}
+			i += 1
+		}
+		self.Clear()
+		match failure {
+			.Some(err) => .Err(err)
+			.None => .Ok(.())
+		}
 	}
 }
 

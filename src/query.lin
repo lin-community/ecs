@@ -1,0 +1,191 @@
+//! Pure storage-level intersection queries and zero-allocation callback iteration.
+
+fun Min2(a: I64, b: I64) -> I64 {
+	if a <= b {
+		a
+	} else {
+		b
+	}
+}
+
+fun Min3(a: I64, b: I64, c: I64) -> I64 {
+	let ab = if a <= b { a } else { b }
+	if ab <= c {
+		ab
+	} else {
+		c
+	}
+}
+
+/// Clears `out` and writes entities shared by both storages (alive-independent).
+/// Uses the smaller storage as driver; steady-state reuse performs `0 B / 0 allocs`.
+pub fun Query2Into[A, B](sa: ^Storage[A], sb: ^Storage[B], var out: List[Entity]) {
+	out.Clear()
+	if sa.Len() <= sb.Len() {
+		let ents = sa.DenseEntities()
+		let n = ents.Len()
+		var i = 0
+		for i < n {
+			let e = ents[i]
+			if sb.Has(e) {
+				out.Push(e)
+			}
+			i += 1
+		}
+	} else {
+		let ents = sb.DenseEntities()
+		let n = ents.Len()
+		var i = 0
+		for i < n {
+			let e = ents[i]
+			if sa.Has(e) {
+				out.Push(e)
+			}
+			i += 1
+		}
+	}
+}
+
+/// Pure storage intersection query: alive-independent, uses the smaller storage as driver.
+pub fun Query2[A, B](sa: ^Storage[A], sb: ^Storage[B]) -> List[Entity] {
+	var out = List[Entity].WithCapacity(Min2(sa.Len(), sb.Len()))
+	Query2Into[A, B](sa, sb, var out)
+	out
+}
+
+/// Clears `out` and writes entities shared by all three storages (alive-independent).
+/// Uses the smallest storage as driver; steady-state reuse performs `0 B / 0 allocs`.
+pub fun Query3Into[A, B, C](sa: ^Storage[A], sb: ^Storage[B], sc: ^Storage[C], var out: List[Entity]) {
+	out.Clear()
+	let la = sa.Len()
+	let lb = sb.Len()
+	let lc = sc.Len()
+	if la <= lb && la <= lc {
+		let ents = sa.DenseEntities()
+		var i = 0
+		for i < la {
+			let e = ents[i]
+			if sb.Has(e) && sc.Has(e) {
+				out.Push(e)
+			}
+			i += 1
+		}
+	} else if lb <= lc {
+		let ents = sb.DenseEntities()
+		var i = 0
+		for i < lb {
+			let e = ents[i]
+			if sa.Has(e) && sc.Has(e) {
+				out.Push(e)
+			}
+			i += 1
+		}
+	} else {
+		let ents = sc.DenseEntities()
+		var i = 0
+		for i < lc {
+			let e = ents[i]
+			if sa.Has(e) && sb.Has(e) {
+				out.Push(e)
+			}
+			i += 1
+		}
+	}
+}
+
+/// Pure storage triple-intersection query: uses the smallest storage as driver.
+pub fun Query3[A, B, C](sa: ^Storage[A], sb: ^Storage[B], sc: ^Storage[C]) -> List[Entity] {
+	var out = List[Entity].WithCapacity(Min3(sa.Len(), sb.Len(), sc.Len()))
+	Query3Into[A, B, C](sa, sb, sc, var out)
+	out
+}
+
+/// Zero-allocation callback iteration over all entities shared by two storages.
+pub fun ForEach2[A, B](sa: ^Storage[A], sb: ^Storage[B], f: (Entity, A, B) -> Unit) {
+	if sa.Len() <= sb.Len() {
+		let n = sa.Len()
+		var i = 0
+		for i < n {
+			let e = sa.EntityAt(i)
+			match sb.Get(e) {
+				.Some(b) => {
+					f(e, sa.denseData[i], b)
+				}
+				.None => {}
+			}
+			i += 1
+		}
+	} else {
+		let n = sb.Len()
+		var i = 0
+		for i < n {
+			let e = sb.EntityAt(i)
+			match sa.Get(e) {
+				.Some(a) => {
+					f(e, a, sb.denseData[i])
+				}
+				.None => {}
+			}
+			i += 1
+		}
+	}
+}
+
+/// Zero-allocation callback iteration over all entities shared by three storages.
+pub fun ForEach3[A, B, C](sa: ^Storage[A], sb: ^Storage[B], sc: ^Storage[C], f: (Entity, A, B, C) -> Unit) {
+	let la = sa.Len()
+	let lb = sb.Len()
+	let lc = sc.Len()
+	if la <= lb && la <= lc {
+		var i = 0
+		for i < la {
+			let e = sa.EntityAt(i)
+			match sb.Get(e) {
+				.Some(b) => {
+					match sc.Get(e) {
+						.Some(c) => {
+							f(e, sa.denseData[i], b, c)
+						}
+						.None => {}
+					}
+				}
+				.None => {}
+			}
+			i += 1
+		}
+	} else if lb <= lc {
+		var i = 0
+		for i < lb {
+			let e = sb.EntityAt(i)
+			match sa.Get(e) {
+				.Some(a) => {
+					match sc.Get(e) {
+						.Some(c) => {
+							f(e, a, sb.denseData[i], c)
+						}
+						.None => {}
+					}
+				}
+				.None => {}
+			}
+			i += 1
+		}
+	} else {
+		var i = 0
+		for i < lc {
+			let e = sc.EntityAt(i)
+			match sa.Get(e) {
+				.Some(a) => {
+					match sb.Get(e) {
+						.Some(b) => {
+							f(e, a, b, sc.denseData[i])
+						}
+						.None => {}
+					}
+				}
+				.None => {}
+			}
+			i += 1
+		}
+	}
+}

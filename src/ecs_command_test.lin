@@ -226,3 +226,228 @@ fun TestCommandBufferClearDiscards(t: ^testing.Test) {
 	t.Equal(world.EntityCount(), 0, "cleared commands did not spawn")
 	t.Equal(pos.Len(), 0, "cleared commands did not add")
 }
+
+@Test
+fun TestCommandBufferWithCapacityReuse(t: ^testing.Test) {
+	let world = World.New()
+	var cb = CommandBuffer.WithCapacity(16)
+	let p1 = cb.Spawn()
+	let p2 = cb.Spawn()
+	cb.Despawn(p1)
+	t.Equal(cb.Len(), 3, "queued ops")
+	t.Equal(cb.PendingCount(), 2, "pending spawns")
+	match world.Flush(var cb) {
+		.Ok(_) => {}
+		.Err(err) => t.Fail("flush failed: " + err.ToString())
+	}
+	t.Equal(world.EntityCount(), 1, "one survivor")
+	match cb.Resolve(p2) {
+		.Some(e) => t.Assert(world.IsAlive(e), "p2 alive")
+		.None => t.Fail("p2 should resolve")
+	}
+	cb.Clear()
+	let p3 = cb.Spawn()
+	cb.Despawn(p3)
+	match world.Flush(var cb) {
+		.Ok(_) => {}
+		.Err(err) => t.Fail("reuse flush failed: " + err.ToString())
+	}
+	t.Equal(world.EntityCount(), 1, "reuse net zero")
+}
+
+@Test
+fun TestComponentBatchBasicAndReuse(t: ^testing.Test) {
+	let world = World.New()
+	let pos = Storage[CPos].New()
+	let e1 = CbufSpawn(t, world)
+	let e2 = CbufSpawn(t, world)
+	let batch = ComponentBatch[CPos].WithCapacity(pos, 8)
+	t.Equal(batch.Len(), 0, "empty batch")
+
+	batch.Add(e1, CPos{ x: 10; y: 20 })
+	batch.Add(e2, CPos{ x: 30; y: 40 })
+	batch.Add(e1, CPos{ x: 15; y: 25 })
+	batch.Remove(e2)
+	t.Equal(batch.Len(), 4, "queued batch len")
+	t.Equal(pos.Len(), 0, "not applied yet")
+
+	match batch.Apply(world) {
+		.Ok(_) => {}
+		.Err(err) => t.Fail("batch apply failed: " + err.ToString())
+	}
+	t.Equal(batch.Len(), 0, "cleared after apply")
+	t.Equal(pos.Len(), 1, "one component remains")
+	t.Equal(world.Get(pos, e1)?.x ?? -1, 15, "last write wins")
+	t.Assert(!world.Has(pos, e2), "e2 removed in FIFO order")
+
+	batch.Add(e2, CPos{ x: 99; y: 100 })
+	batch.Clear()
+	t.Equal(batch.Len(), 0, "manual clear")
+	match batch.Apply(world) {
+		.Ok(_) => {}
+		.Err(err) => t.Fail("empty apply failed: " + err.ToString())
+	}
+	t.Assert(!world.Has(pos, e2), "cleared op skipped")
+
+	batch.Add(e2, CPos{ x: 7; y: 8 })
+	match batch.Apply(world) {
+		.Ok(_) => {}
+		.Err(err) => t.Fail("reuse apply failed: " + err.ToString())
+	}
+	t.Equal(world.Get(pos, e2)?.y ?? -1, 8, "reuse applied")
+	t.Assert(pos.CheckInvariants(), "storage invariants hold")
+}
+
+@Test
+fun TestComponentBatchApplyResolvedWithSpawn(t: ^testing.Test) {
+	let world = World.New()
+	let pos = Storage[CPos].New()
+	var cb = CommandBuffer.WithCapacity(4)
+	let p1 = cb.Spawn()
+	let p2 = cb.Spawn()
+	let existing = CbufSpawn(t, world)
+
+	let batch = ComponentBatch[CPos].New(pos)
+	batch.Add(p1, CPos{ x: 101; y: 102 })
+	batch.Add(p2, CPos{ x: 201; y: 202 })
+	batch.Add(existing, CPos{ x: 301; y: 302 })
+	batch.Remove(p2)
+
+	match world.Flush(var cb) {
+		.Ok(_) => {}
+		.Err(err) => t.Fail("flush spawns failed: " + err.ToString())
+	}
+	match batch.ApplyResolved(world, cb) {
+		.Ok(_) => {}
+		.Err(err) => t.Fail("apply resolved failed: " + err.ToString())
+	}
+	t.Equal(batch.Len(), 0, "batch cleared after ApplyResolved")
+	let r1 = cb.Resolve(p1) ?? Entity.Null()
+	let r2 = cb.Resolve(p2) ?? Entity.Null()
+	t.Equal(world.Get(pos, r1)?.x ?? -1, 101, "p1 resolved component")
+	t.Assert(!world.Has(pos, r2), "p2 removed after add")
+	t.Equal(world.Get(pos, existing)?.y ?? -1, 302, "existing updated")
+}
+
+@Test
+fun TestComponentBatchErrors(t: ^testing.Test) {
+	let world = World.New()
+	let pos = Storage[I64].New()
+	let live = CbufSpawn(t, world)
+	let dead = CbufSpawn(t, world)
+	t.Assert(world.Despawn(dead), "despawn dead")
+
+	let batch = ComponentBatch[I64].New(pos)
+	batch.Add(dead, 55)
+	batch.Add(live, 66)
+	match batch.Apply(world) {
+		.Ok(_) => t.Fail("dead entity must fail")
+		.Err(err) => t.Equal(err.kind, .DeadEntity, "dead entity error kind")
+	}
+	t.Equal(batch.Len(), 0, "batch cleared on error")
+	t.Assert(!world.Has(pos, live), "trailing op discarded on error")
+
+	var cb = CommandBuffer.New()
+	let pending = cb.Spawn()
+	batch.Add(pending, 77)
+	match batch.Apply(world) {
+		.Ok(_) => t.Fail("pending without ApplyResolved must fail")
+		.Err(err) => t.Equal(err.kind, .InvalidConfig, "pending Apply error kind")
+	}
+
+	batch.Remove(pending)
+	match batch.Apply(world) {
+		.Ok(_) => t.Fail("pending remove without ApplyResolved must fail")
+		.Err(err) => t.Equal(err.kind, .InvalidConfig, "pending Remove error kind")
+	}
+
+	batch.Add(pending, 88)
+	match batch.ApplyResolved(world, cb) {
+		.Ok(_) => t.Fail("unresolved placeholder in ApplyResolved must fail")
+		.Err(err) => t.Equal(err.kind, .InvalidConfig, "unresolved ApplyResolved error kind")
+	}
+	t.Equal(batch.Len(), 0, "batch cleared on ApplyResolved error")
+
+	match world.Flush(var cb) {
+		.Ok(_) => {}
+		.Err(err) => t.Fail("flush pending: " + err.ToString())
+	}
+	batch.Add(dead, 99)
+	match batch.ApplyResolved(world, cb) {
+		.Ok(_) => t.Fail("dead entity in ApplyResolved must fail")
+		.Err(err) => t.Equal(err.kind, .DeadEntity, "dead ApplyResolved error kind")
+	}
+	batch.Remove(dead)
+	match batch.Apply(world) {
+		.Ok(_) => {}
+		.Err(err) => t.Fail("remove dead is no-op: " + err.ToString())
+	}
+}
+
+@Test
+fun TestQueryIntoAndForEach13(t: ^testing.Test) {
+	let world = World.New()
+	let sa = Storage[I64].New()
+	let sb = Storage[I64].New()
+	let sc = Storage[I64].New()
+	let e1 = CbufSpawn(t, world)
+	let e2 = CbufSpawn(t, world)
+	let e3 = CbufSpawn(t, world)
+	let dead = CbufSpawn(t, world)
+	_ = world.Add(sa, e1, 1)
+	_ = world.Add(sb, e1, 10)
+	_ = world.Add(sc, e1, 100)
+	_ = world.Add(sa, e2, 2)
+	_ = world.Add(sb, e2, 20)
+	_ = world.Add(sa, e3, 3)
+	_ = world.Add(sa, dead, 4)
+	_ = world.Add(sb, dead, 40)
+	_ = world.Add(sc, dead, 400)
+	t.Assert(world.Despawn(dead), "despawn dead")
+
+	var out = List[Entity].WithCapacity(8)
+	out.Push(e3)
+	world.Query1Into(sa, var out)
+	t.Equal(out.Len(), 3, "Query1Into clears and writes alive")
+	world.Query2Into(sa, sb, var out)
+	t.Equal(out.Len(), 2, "Query2Into alive pair count")
+	world.Query3Into(sa, sb, sc, var out)
+	t.Equal(out.Len(), 1, "Query3Into alive triple count")
+	t.Assert(out[0].Equals(e1), "Query3Into matched e1")
+
+	Query2Into(sa, sb, var out)
+	t.Equal(out.Len(), 2, "free Query2Into")
+	Query3Into(sa, sb, sc, var out)
+	t.Equal(out.Len(), 1, "free Query3Into")
+
+	// Also insert stale entry directly in storage to ensure World.Query*Into filters dead.
+	_ = sa.Insert(dead, 9)
+	_ = sb.Insert(dead, 90)
+	_ = sc.Insert(dead, 900)
+	world.Query1Into(sa, var out)
+	t.Equal(out.Len(), 3, "World.Query1Into skips dead")
+	world.Query2Into(sa, sb, var out)
+	t.Equal(out.Len(), 2, "World.Query2Into skips dead")
+	world.Query3Into(sa, sb, sc, var out)
+	t.Equal(out.Len(), 1, "World.Query3Into skips dead")
+	t.Equal(world.Query2(sa, sb).Len(), 2, "World.Query2 skips dead")
+	t.Equal(world.Query3(sa, sb, sc).Len(), 1, "World.Query3 skips dead")
+
+	let sum1 = box (0 as I64)
+	world.ForEach1(sa, (_: Entity, a: I64) => {
+		*sum1 = *sum1 + a
+	})
+	t.Equal(*sum1, 6, "World.ForEach1 alive sum")
+
+	let sum3 = box (0 as I64)
+	world.ForEach3(sa, sb, sc, (_: Entity, a: I64, b: I64, c: I64) => {
+		*sum3 = *sum3 + a + b + c
+	})
+	t.Equal(*sum3, 111, "World.ForEach3 alive sum")
+
+	let rawSum3 = box (0 as I64)
+	ForEach3(sa, sb, sc, (_: Entity, a: I64, b: I64, c: I64) => {
+		*rawSum3 = *rawSum3 + a + b + c
+	})
+	t.Equal(*rawSum3, 1110, "free ForEach3 includes dead storage entry")
+}
