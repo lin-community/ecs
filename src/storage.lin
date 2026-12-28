@@ -221,8 +221,8 @@ def[T] Storage[T] {
 
 	/// Returns a snapshot list of stored entity handles in dense order.
 	pub fun Entities(self) -> List[Entity] {
-		let out: List[Entity] = []
 		let n = self.denseEntities.Len()
+		let out: List[Entity] = List[Entity].WithCapacity(n)
 		var i = 0
 		for i < n {
 			out.Push(self.denseEntities[i])

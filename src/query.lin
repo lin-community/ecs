@@ -9,32 +9,51 @@ fun Min3(a: I64, b: I64, c: I64) -> I64 {
 	if ab <= c { ab } else { c }
 }
 
+fun Query2Scan[A, B](drv: ^Storage[A], other: ^Storage[B], var out: List[Entity]) {
+	let ents = drv.denseEntities
+	let oSparse = other.sparse
+	let oGen = other.denseGen
+	let oEnts = other.denseEntities
+	let n = ents.Len()
+	let sLen = oSparse.Len()
+	let oLen = oEnts.Len()
+	if oLen != oGen.Len() || n == 0 || oLen == 0 {
+		return
+	}
+	fixed (ents, oSparse, oGen, oEnts) {
+		// SAFETY: All 4 buffers are pinned; idx < sLen and slot < oLen checked before deref.
+		unsafe {
+			let ep = ents.AsPtr()
+			let sp = oSparse.AsPtr()
+			let gp = oGen.AsPtr()
+			let oep = oEnts.AsPtr()
+			var i: I64 = 0
+			for i < n {
+				let e = *(ep + i)
+				let idx = e.id as I64
+				if e.id != 0u32 && !e.IsPending() && idx < sLen {
+					let s = *(sp + idx)
+					if s >= 0 {
+						let slot = s as I64
+						if slot < oLen && *(gp + slot) == e.gen && (*(oep + slot)).Equals(e) {
+							out.Push(e)
+						}
+					}
+				}
+				i += 1
+			}
+		}
+	}
+}
+
 /// Clears `out` and writes entities shared by both storages (alive-independent).
 /// Uses the smaller storage as driver; steady-state reuse performs `0 B / 0 allocs`.
 pub fun Query2Into[A, B](sa: ^Storage[A], sb: ^Storage[B], var out: List[Entity]) {
 	out.Clear()
 	if sa.Len() <= sb.Len() {
-		let ents = sa.DenseEntities()
-		let n = ents.Len()
-		var i = 0
-		for i < n {
-			let e = ents[i]
-			if sb.Has(e) {
-				out.Push(e)
-			}
-			i += 1
-		}
+		Query2Scan[A, B](sa, sb, var out)
 	} else {
-		let ents = sb.DenseEntities()
-		let n = ents.Len()
-		var i = 0
-		for i < n {
-			let e = ents[i]
-			if sa.Has(e) {
-				out.Push(e)
-			}
-			i += 1
-		}
+		Query2Scan[B, A](sb, sa, var out)
 	}
 }
 
@@ -45,6 +64,55 @@ pub fun Query2[A, B](sa: ^Storage[A], sb: ^Storage[B]) -> List[Entity] {
 	out
 }
 
+fun Query3Scan[A, B, C](drv: ^Storage[A], s1: ^Storage[B], s2: ^Storage[C], var out: List[Entity]) {
+	let ents = drv.denseEntities
+	let sp1 = s1.sparse
+	let g1 = s1.denseGen
+	let e1 = s1.denseEntities
+	let sp2 = s2.sparse
+	let g2 = s2.denseGen
+	let e2 = s2.denseEntities
+	let n = ents.Len()
+	let sLen1 = sp1.Len()
+	let oLen1 = e1.Len()
+	let sLen2 = sp2.Len()
+	let oLen2 = e2.Len()
+	if n == 0 || oLen1 == 0 || oLen2 == 0 || oLen1 != g1.Len() || oLen2 != g2.Len() {
+		return
+	}
+	fixed (ents, sp1, g1, e1, sp2, g2, e2) {
+		// SAFETY: All 7 buffers are pinned; idx < sLen and slot < oLen checked before every deref.
+		unsafe {
+			let ep = ents.AsPtr()
+			let pSp1 = sp1.AsPtr()
+			let pG1 = g1.AsPtr()
+			let pE1 = e1.AsPtr()
+			let pSp2 = sp2.AsPtr()
+			let pG2 = g2.AsPtr()
+			let pE2 = e2.AsPtr()
+			var i: I64 = 0
+			for i < n {
+				let e = *(ep + i)
+				let idx = e.id as I64
+				if e.id != 0u32 && !e.IsPending() && idx < sLen1 && idx < sLen2 {
+					let sl1 = *(pSp1 + idx)
+					let sl2 = *(pSp2 + idx)
+					if sl1 >= 0 && sl2 >= 0 {
+						let k1 = sl1 as I64
+						let k2 = sl2 as I64
+						if k1 < oLen1 && k2 < oLen2 && *(pG1 + k1) == e.gen &&
+								*(pG2 + k2) == e.gen && (*(pE1 + k1)).Equals(e) &&
+								(*(pE2 + k2)).Equals(e) {
+							out.Push(e)
+						}
+					}
+				}
+				i += 1
+			}
+		}
+	}
+}
+
 /// Clears `out` and writes entities shared by all three storages (alive-independent).
 /// Uses the smallest storage as driver; steady-state reuse performs `0 B / 0 allocs`.
 pub fun Query3Into[A, B, C](sa: ^Storage[A], sb: ^Storage[B], sc: ^Storage[C], var out: List[Entity]) {
@@ -53,35 +121,11 @@ pub fun Query3Into[A, B, C](sa: ^Storage[A], sb: ^Storage[B], sc: ^Storage[C], v
 	let lb = sb.Len()
 	let lc = sc.Len()
 	if la <= lb && la <= lc {
-		let ents = sa.DenseEntities()
-		var i = 0
-		for i < la {
-			let e = ents[i]
-			if sb.Has(e) && sc.Has(e) {
-				out.Push(e)
-			}
-			i += 1
-		}
+		Query3Scan[A, B, C](sa, sb, sc, var out)
 	} else if lb <= lc {
-		let ents = sb.DenseEntities()
-		var i = 0
-		for i < lb {
-			let e = ents[i]
-			if sa.Has(e) && sc.Has(e) {
-				out.Push(e)
-			}
-			i += 1
-		}
+		Query3Scan[B, A, C](sb, sa, sc, var out)
 	} else {
-		let ents = sc.DenseEntities()
-		var i = 0
-		for i < lc {
-			let e = ents[i]
-			if sa.Has(e) && sb.Has(e) {
-				out.Push(e)
-			}
-			i += 1
-		}
+		Query3Scan[C, A, B](sc, sa, sb, var out)
 	}
 }
 
