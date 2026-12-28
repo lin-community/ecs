@@ -51,7 +51,16 @@ fun TestConcurrentSharedAndIndependentRace(t: ^testing.Test) {
 	t.Assert(pos.CheckInvariants() && vel.CheckInvariants() && tag.CheckInvariants(), "race invariants")
 }
 
-fun ConcurrentWorker(sharedWorld: ^World, sharedPos: ^Storage[I64], sharedVel: ^Storage[I64], sharedTag: ^Storage[I64], n: I64, iters: I64, tagCount: I64, salt: I64) -> I64 {
+fun ConcurrentWorker(
+	sharedWorld: ^World,
+	sharedPos: ^Storage[I64],
+	sharedVel: ^Storage[I64],
+	sharedTag: ^Storage[I64],
+	n: I64,
+	iters: I64,
+	tagCount: I64,
+	salt: I64,
+) -> I64 {
 	// Independent mutable world owned by this coroutine.
 	let localWorld = World.New()
 	let localPos = Storage[I64].New()
@@ -126,9 +135,5 @@ fun ConcurrentWorker(sharedWorld: ^World, sharedPos: ^Storage[I64], sharedVel: ^
 		}
 		iter += 1
 	}
-	if ok {
-		checksum
-	} else {
-		-1
-	}
+	if ok { checksum } else { -1 }
 }

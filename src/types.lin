@@ -52,12 +52,14 @@ def Entity {
 
 	/// Packs `(id, gen)` into a `U64` with `gen` in the high 32 bits.
 	pub fun Pack(self) -> U64 {
-		self.gen as U64 << 32u64 | self.id as U64
+		((self.gen as U64) << 32u64) | (self.id as U64)
 	}
 
 	/// Formats the handle as `"Entity(id, gen)"`.
 	pub fun ToString(self) -> String {
-		if self.IsNull() { return "Entity.Null" }
+		if self.IsNull() {
+			return "Entity.Null"
+		}
 		if self.IsPending() {
 			return "Entity.Pending(" + (self.id as I64).ToString() + ")"
 		}
@@ -231,11 +233,17 @@ def CommandBuffer {
 	/// Resolves a deferred spawn placeholder to its real entity after `World.Flush`.
 	/// Non-pending handles are returned unchanged.
 	pub fun Resolve(self, e: Entity) -> ?Entity {
-		if !e.IsPending() { return .Some(e) }
+		if !e.IsPending() {
+			return .Some(e)
+		}
 		let idx = e.id as I64
-		if idx < 0 || idx >= self.state.pending.Len() { return .None }
+		if idx < 0 || idx >= self.state.pending.Len() {
+			return .None
+		}
 		let resolved = self.state.pending[idx]
-		if resolved.IsNull() { return .None }
+		if resolved.IsNull() {
+			return .None
+		}
 		.Some(resolved)
 	}
 }
@@ -393,7 +401,9 @@ def[T] ComponentBatch[T] {
 }
 
 fun ResolveDeferred(pending: List[Entity], e: Entity) -> Entity ! EcsError {
-	if !e.IsPending() { return .Ok(e) }
+	if !e.IsPending() {
+		return .Ok(e)
+	}
 	let idx = e.id as I64
 	if idx < 0 || idx >= pending.Len() {
 		return .Err(EcsError.New(.InvalidConfig, "deferred entity token out of range " + e.ToString()))

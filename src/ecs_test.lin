@@ -45,7 +45,9 @@ fun MustAdd[T](t: ^testing.Test, w: ^World, s: ^Storage[T], e: Entity, value: T)
 fun HasId(list: List[Entity], id: U32) -> Bool {
 	var i = 0
 	for i < list.Len() {
-		if list[i].id == id { return true }
+		if list[i].id == id {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -68,7 +70,7 @@ fun TestEntityHandleBasics(t: ^testing.Test) {
 	t.Assert(e.Equals(Entity{ id: 7u32; gen: 3u32 }), "Equals true")
 	t.Assert(!e.Equals(Entity{ id: 7u32; gen: 4u32 }), "Equals false gen")
 	t.Assert(!e.Equals(Entity{ id: 8u32; gen: 3u32 }), "Equals false id")
-	t.Equal(e.Pack(), 3u64 << 32u64 | 7u64, "Pack layout")
+	t.Equal(e.Pack(), (3u64 << 32u64) | 7u64, "Pack layout")
 	t.Equal(e.ToString(), "Entity(7, 3)", "Entity ToString")
 
 	let pending = Entity{ id: 2u32; gen: PENDING_GEN }
@@ -422,7 +424,10 @@ fun TestWorldQueriesAndEach(t: ^testing.Test) {
 	t.Assert(HasId(fq2, 1u32) && HasId(fq2, 4u32) && HasId(fq2, 7u32) && HasId(fq2, 10u32), "free Query2 expected ids")
 	let swq2 = Query2(vel, pos)
 	t.Equal(swq2.Len(), 4, "swapped driver Query2 count")
-	t.Assert(HasId(swq2, 1u32) && HasId(swq2, 4u32) && HasId(swq2, 7u32) && HasId(swq2, 10u32), "swapped Query2 expected ids")
+	t.Assert(
+		HasId(swq2, 1u32) && HasId(swq2, 4u32) && HasId(swq2, 7u32) && HasId(swq2, 10u32),
+		"swapped Query2 expected ids",
+	)
 	let fq3 = Query3(pos, vel, health)
 	t.Equal(fq3.Len(), 2, "free Query3 count")
 	t.Assert(HasId(fq3, 1u32) && HasId(fq3, 7u32), "free Query3 expected ids")

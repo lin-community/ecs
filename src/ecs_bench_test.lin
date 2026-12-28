@@ -31,7 +31,7 @@ fun BenchIterate100kTwoComponents(b: ^testing.Bench) {
 	let flip = box (0 as I64)
 	b.SetBytes(N * 32)
 	// Rotate two deterministic 100k datasets on every timed iteration.
-	b.Iter(() => {
+	b.Iter { =>
 		*flip = 1 - *flip
 		let pos = if *flip == 0 { posA } else { posB }
 		let vel = if *flip == 0 { velA } else { velB }
@@ -55,7 +55,7 @@ fun BenchIterate100kTwoComponents(b: ^testing.Bench) {
 			k += 1
 		}
 		b.Keep(sum)
-	})
+	}
 }
 
 @Bench
@@ -64,7 +64,7 @@ fun BenchSpawnDespawn10k(b: ^testing.Bench) {
 	let world = World.New()
 	let pos = Storage[BPos].New()
 	let batch: List[Entity] = List[Entity].WithCapacity(N)
-	b.Iter(() => {
+	b.Iter { =>
 		batch.Clear()
 		var i = 0
 		var sum: I64 = 0
@@ -84,7 +84,7 @@ fun BenchSpawnDespawn10k(b: ^testing.Bench) {
 			i += 1
 		}
 		b.Keep(sum + world.EntityCount() + pos.Len())
-	})
+	}
 }
 
 @Bench
@@ -97,7 +97,7 @@ fun BenchStorageInsertRemove10k(b: ^testing.Bench) {
 		entities.Push(Entity{ id: i as U32 + 1u32; gen: 1u32 })
 		i += 1
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		var sum: I64 = 0
 		var k = 0
 		for k < N {
@@ -122,7 +122,7 @@ fun BenchStorageInsertRemove10k(b: ^testing.Bench) {
 			k += 1
 		}
 		b.Keep(sum)
-	})
+	}
 }
 
 @Bench
@@ -146,7 +146,7 @@ fun BenchQuery2Sparse100k(b: ^testing.Bench) {
 		i += 1
 	}
 	let flip = box (0 as I64)
-	b.Iter(() => {
+	b.Iter { =>
 		*flip = 1 - *flip
 		if *flip == 0 {
 			let q = Query2(posA, velA)
@@ -155,7 +155,7 @@ fun BenchQuery2Sparse100k(b: ^testing.Bench) {
 			let q = Query2(posB, velB)
 			b.Keep(q.Len())
 		}
-	})
+	}
 }
 
 @Bench
@@ -172,7 +172,7 @@ fun BenchCommandBufferApply1k(b: ^testing.Bench) {
 		i += 1
 	}
 	let counter = box (0 as I64)
-	b.Iter(() => {
+	b.Iter { =>
 		*counter = *counter + 1
 		let base = *counter * 7
 		var cb = CommandBuffer.New()
@@ -190,7 +190,7 @@ fun BenchCommandBufferApply1k(b: ^testing.Bench) {
 			.Err(_) => b.Keep(-1)
 		}
 		b.Keep((world.Get(pos, entities[0]) ?? -1) + world.EntityCount())
-	})
+	}
 }
 
 @Bench
@@ -215,7 +215,7 @@ fun BenchQuery2IntoSparse100k(b: ^testing.Bench) {
 	}
 	let out = box List[Entity].WithCapacity(N)
 	let flip = box (0 as I64)
-	b.Iter(() => {
+	b.Iter { =>
 		*flip = 1 - *flip
 		if *flip == 0 {
 			Query2Into(posA, velA, var *out)
@@ -223,7 +223,7 @@ fun BenchQuery2IntoSparse100k(b: ^testing.Bench) {
 			Query2Into(posB, velB, var *out)
 		}
 		b.Keep((*out).Len())
-	})
+	}
 }
 
 @Bench
@@ -241,7 +241,7 @@ fun BenchComponentBatchApply1k(b: ^testing.Bench) {
 	}
 	let batch = ComponentBatch[I64].WithCapacity(pos, N)
 	let counter = box (0 as I64)
-	b.Iter(() => {
+	b.Iter { =>
 		*counter = *counter + 1
 		let base = *counter * 7
 		batch.Clear()
@@ -255,7 +255,7 @@ fun BenchComponentBatchApply1k(b: ^testing.Bench) {
 			.Err(_) => b.Keep(-1)
 		}
 		b.Keep(world.Get(pos, entities[0]) ?? -1)
-	})
+	}
 }
 
 @Bench
@@ -265,7 +265,7 @@ fun BenchCommandBufferSpawnDespawn1k(b: ^testing.Bench) {
 	_ = world.Reserve(N)
 	let cb = box CommandBuffer.WithCapacity(N * 2)
 	let spawned: List[Entity] = List[Entity].WithCapacity(N)
-	b.Iter(() => {
+	b.Iter { =>
 		(*cb).Clear()
 		spawned.Clear()
 		var k = 0
@@ -283,5 +283,5 @@ fun BenchCommandBufferSpawnDespawn1k(b: ^testing.Bench) {
 			.Err(_) => b.Keep(-1)
 		}
 		b.Keep(world.EntityCount())
-	})
+	}
 }

@@ -93,7 +93,9 @@ def World {
 	/// Destroys a live entity, increments its generation, clears all registered storages,
 	/// and returns `true`. Returns `false` for null, stale, or already-despawned handles.
 	pub fun Despawn(var self, e: Entity) -> Bool {
-		if !self.IsAlive(e) { return false }
+		if !self.IsAlive(e) {
+			return false
+		}
 		let i = e.id as I64
 		self.alive[i] = false
 		self.count -= 1
@@ -118,9 +120,13 @@ def World {
 	@NoGC
 	@Inline
 	pub fun IsAlive(self, e: Entity) -> Bool {
-		if e.id == 0u32 || e.IsPending() { return false }
+		if e.id == 0u32 || e.IsPending() {
+			return false
+		}
 		let i = e.id as I64
-		if i < 0 || i >= self.alive.Len() { return false }
+		if i < 0 || i >= self.alive.Len() {
+			return false
+		}
 		self.alive[i] && self.gens[i] == e.gen
 	}
 
@@ -152,7 +158,7 @@ def World {
 
 	/// Returns alive entity handles in ascending entity-id order.
 	pub fun Entities(self) -> List[Entity] {
-		var out: List[Entity] = []
+		let out = List[Entity].WithCapacity(self.count)
 		let n = self.alive.Len()
 		var i = 0
 		for i < n {
@@ -196,7 +202,9 @@ def World {
 	@NoGC
 	@Inline
 	pub fun Get[T](self, slot: ^Storage[T], e: Entity) -> ?T {
-		if !self.IsAlive(e) { return .None }
+		if !self.IsAlive(e) {
+			return .None
+		}
 		slot.Get(e)
 	}
 
@@ -221,13 +229,17 @@ def World {
 
 	/// Removes the component for a live entity; returns `false` if absent or dead.
 	pub fun Remove[T](var self, slot: ^Storage[T], e: Entity) -> Bool {
-		if !self.IsAlive(e) { return false }
+		if !self.IsAlive(e) {
+			return false
+		}
 		slot.Remove(e)
 	}
 
 	/// Removes and returns the component for a live entity.
 	pub fun Take[T](var self, slot: ^Storage[T], e: Entity) -> ?T {
-		if !self.IsAlive(e) { return .None }
+		if !self.IsAlive(e) {
+			return .None
+		}
 		slot.Take(e)
 	}
 

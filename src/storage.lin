@@ -98,13 +98,23 @@ def[T] Storage[T] {
 	@Inline
 	pub fun DenseIndex(self, e: Entity) -> I64 {
 		let idx = e.id as I64
-		if e.id == 0u32 || e.IsPending() || idx >= self.sparse.Len() { return -1 }
+		if e.id == 0u32 || e.IsPending() || idx >= self.sparse.Len() {
+			return -1
+		}
 		let s = self.sparse[idx]
-		if s < 0 { return -1 }
+		if s < 0 {
+			return -1
+		}
 		let slot = s as I64
-		if slot >= self.denseData.Len() { return -1 }
-		if self.denseGen[slot] != e.gen { return -1 }
-		if !self.denseEntities[slot].Equals(e) { return -1 }
+		if slot >= self.denseData.Len() {
+			return -1
+		}
+		if self.denseGen[slot] != e.gen {
+			return -1
+		}
+		if !self.denseEntities[slot].Equals(e) {
+			return -1
+		}
 		slot
 	}
 
@@ -155,7 +165,9 @@ def[T] Storage[T] {
 	@Inline
 	pub fun Get(self, e: Entity) -> ?T {
 		let slot = self.DenseIndex(e)
-		if slot < 0 { return .None }
+		if slot < 0 {
+			return .None
+		}
 		self.denseData.Get(slot)
 	}
 
@@ -181,7 +193,9 @@ def[T] Storage[T] {
 	/// Swap-removes the component for `e`; returns `true` only when it existed.
 	pub fun Remove(var self, e: Entity) -> Bool {
 		let slot = self.DenseIndex(e)
-		if slot < 0 { return false }
+		if slot < 0 {
+			return false
+		}
 		self.RemoveSlot(slot, e.id)
 		true
 	}
@@ -189,7 +203,9 @@ def[T] Storage[T] {
 	/// Swap-removes and returns the component for `e`.
 	pub fun Take(var self, e: Entity) -> ?T {
 		let slot = self.DenseIndex(e)
-		if slot < 0 { return .None }
+		if slot < 0 {
+			return .None
+		}
 		let value = self.denseData[slot]
 		self.RemoveSlot(slot, e.id)
 		.Some(value)
@@ -228,7 +244,9 @@ def[T] Storage[T] {
 	/// Claims the one-time world cleanup registration flag for this storage.
 	/// Returns `true` only for the first caller.
 	pub fun ClaimRegistration(var self) -> Bool {
-		if self.registered { return false }
+		if self.registered {
+			return false
+		}
 		self.registered = true
 		true
 	}
@@ -236,15 +254,25 @@ def[T] Storage[T] {
 	/// Verifies the dense/sparse/generation consistency invariants.
 	pub fun CheckInvariants(self) -> Bool {
 		let n = self.denseData.Len()
-		if n != self.denseEntities.Len() || n != self.denseGen.Len() { return false }
+		if n != self.denseEntities.Len() || n != self.denseGen.Len() {
+			return false
+		}
 		var i = 0
 		for i < n {
 			let e = self.denseEntities[i]
-			if e.id == 0u32 || e.IsPending() { return false }
+			if e.id == 0u32 || e.IsPending() {
+				return false
+			}
 			let idx = e.id as I64
-			if idx < 0 || idx >= self.sparse.Len() { return false }
-			if self.sparse[idx] != i as I32 { return false }
-			if self.denseGen[i] != e.gen { return false }
+			if idx < 0 || idx >= self.sparse.Len() {
+				return false
+			}
+			if self.sparse[idx] != i as I32 {
+				return false
+			}
+			if self.denseGen[i] != e.gen {
+				return false
+			}
 			i += 1
 		}
 		var refs: I64 = 0
@@ -254,8 +282,12 @@ def[T] Storage[T] {
 			let s = self.sparse[j]
 			if s >= 0 {
 				let slot = s as I64
-				if slot >= n { return false }
-				if self.denseEntities[slot].id != j as U32 { return false }
+				if slot >= n {
+					return false
+				}
+				if self.denseEntities[slot].id != j as U32 {
+					return false
+				}
 				refs += 1
 			}
 			j += 1

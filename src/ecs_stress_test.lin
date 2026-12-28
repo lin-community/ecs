@@ -28,7 +28,7 @@ fun TestDifferentialNaiveModel(t: ^testing.Test) {
 	let world = World.New()
 	let pos = Storage[I64].New()
 	let tag = Storage[I64].New()
-	var alive: List[Entity] = []
+	let alive: List[Entity] = []
 	let modelPos: Map[U64, I64] = [:]
 	let modelTag: Map[U64, I64] = [:]
 	var rng: I64 = 12345
@@ -320,10 +320,19 @@ fun TestIterationScalingLinear(t: ^testing.Test) {
 	t.Assert(dSmall > 0, "small scan must be measurable")
 	t.Assert(dSmall >= 10_000, "small scan unexpectedly tiny: " + dSmall.ToString())
 	let ratio = dLarge / dSmall
-	t.Assert(ratio <= 20, "iteration scaling must be linear (<=20x), got ratio=" + ratio.ToString() + " dSmall=" + dSmall.ToString() + " dLarge=" + dLarge.ToString())
+	t.Assert(ratio <= 20, "iteration scaling must be linear (<=20x), got ratio=" + ratio.ToString() + " dSmall=" +
+		dSmall.ToString() + " dLarge=" + dLarge.ToString())
 }
 
-fun VerifyModel(t: ^testing.Test, world: ^World, pos: ^Storage[I64], tag: ^Storage[I64], alive: List[Entity], modelPos: Map[U64, I64], modelTag: Map[U64, I64]) {
+fun VerifyModel(
+	t: ^testing.Test,
+	world: ^World,
+	pos: ^Storage[I64],
+	tag: ^Storage[I64],
+	alive: List[Entity],
+	modelPos: Map[U64, I64],
+	modelTag: Map[U64, I64],
+) {
 	t.Equal(world.EntityCount(), alive.Len(), "model alive count")
 	t.Equal(pos.Len(), modelPos.Len(), "model pos len")
 	t.Equal(tag.Len(), modelTag.Len(), "model tag len")

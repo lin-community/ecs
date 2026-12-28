@@ -1,20 +1,12 @@
 //! Pure storage-level intersection queries and zero-allocation callback iteration.
 
 fun Min2(a: I64, b: I64) -> I64 {
-	if a <= b {
-		a
-	} else {
-		b
-	}
+	if a <= b { a } else { b }
 }
 
 fun Min3(a: I64, b: I64, c: I64) -> I64 {
 	let ab = if a <= b { a } else { b }
-	if ab <= c {
-		ab
-	} else {
-		c
-	}
+	if ab <= c { ab } else { c }
 }
 
 /// Clears `out` and writes entities shared by both storages (alive-independent).
