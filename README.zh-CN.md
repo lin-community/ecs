@@ -24,7 +24,7 @@
 
 ```toml
 [dependencies]
-ecs = { pkg = "lin-community/ecs", version = ">=0.1.0" }
+ecs = { pkg = "lin-community/ecs", version = ">=0.1.4" }
 ```
 
 或使用命令行：`lin add lin-community/ecs --as ecs`，随后：

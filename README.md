@@ -2,7 +2,7 @@
 
 Pure-Lin zero-dependency Entity Component System (ECS) with generational entity handles, dense/sparse `Storage[T]` component sets, deterministic queries, and deferred `CommandBuffer` flushing.
 
-[English](#english) | [简体中文](#简体中文)
+English | [简体中文](README.zh-CN.md)
 
 ---
 
@@ -24,7 +24,7 @@ Pure-Lin zero-dependency Entity Component System (ECS) with generational entity 
 
 ```toml
 [dependencies]
-ecs = { pkg = "lin-community/ecs", version = ">=0.1.0" }
+ecs = { pkg = "lin-community/ecs", version = ">=0.1.4" }
 ```
 
 Or with the CLI: `lin add lin-community/ecs --as ecs`, then:
@@ -266,7 +266,7 @@ Apache-2.0
 
 ```toml
 [dependencies]
-ecs = { pkg = "lin-community/ecs", version = ">=0.1.0" }
+ecs = { pkg = "lin-community/ecs", version = ">=0.1.4" }
 ```
 
 或使用命令行：`lin add lin-community/ecs --as ecs`，随后：
