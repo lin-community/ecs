@@ -12,37 +12,28 @@ fun Min3(a: I64, b: I64, c: I64) -> I64 {
 fun Query2Scan[A, B](drv: ^Storage[A], other: ^Storage[B], var out: List[Entity]) {
 	let ents = drv.denseEntities
 	let oSparse = other.sparse
-	let oGen = other.denseGen
 	let oEnts = other.denseEntities
 	let n = ents.Len()
 	let sLen = oSparse.Len()
 	let oLen = oEnts.Len()
-	if oLen != oGen.Len() || n == 0 || oLen == 0 {
+	if n == 0 || oLen == 0 || oLen != other.denseGen.Len() {
 		return
 	}
-	fixed (ents, oSparse, oGen, oEnts) {
-		// SAFETY: All 4 buffers are pinned; idx < sLen and slot < oLen checked before deref.
-		unsafe {
-			let ep = ents.AsPtr()
-			let sp = oSparse.AsPtr()
-			let gp = oGen.AsPtr()
-			let oep = oEnts.AsPtr()
-			var i: I64 = 0
-			for i < n {
-				let e = *(ep + i)
-				let idx = e.id as I64
-				if e.id != 0u32 && !e.IsPending() && idx < sLen {
-					let s = *(sp + idx)
-					if s >= 0 {
-						let slot = s as I64
-						if slot < oLen && *(gp + slot) == e.gen && (*(oep + slot)).Equals(e) {
-							out.Push(e)
-						}
-					}
+	var i: I64 = 0
+	for i < n {
+		let e = ents[i]
+		let idx = e.id as I64
+		if idx > 0 && idx < sLen {
+			let s = oSparse[idx]
+			if s >= 0 {
+				let slot = s as I64
+				// Storage never inserts PENDING_GEN entities, so Equals(e) guarantees !e.IsPending().
+				if slot < oLen && oEnts[slot].Equals(e) {
+					out.Push(e)
 				}
-				i += 1
 			}
 		}
+		i += 1
 	}
 }
 
@@ -67,49 +58,35 @@ pub fun Query2[A, B](sa: ^Storage[A], sb: ^Storage[B]) -> List[Entity] {
 fun Query3Scan[A, B, C](drv: ^Storage[A], s1: ^Storage[B], s2: ^Storage[C], var out: List[Entity]) {
 	let ents = drv.denseEntities
 	let sp1 = s1.sparse
-	let g1 = s1.denseGen
 	let e1 = s1.denseEntities
 	let sp2 = s2.sparse
-	let g2 = s2.denseGen
 	let e2 = s2.denseEntities
 	let n = ents.Len()
 	let sLen1 = sp1.Len()
 	let oLen1 = e1.Len()
 	let sLen2 = sp2.Len()
 	let oLen2 = e2.Len()
-	if n == 0 || oLen1 == 0 || oLen2 == 0 || oLen1 != g1.Len() || oLen2 != g2.Len() {
+	if n == 0 || oLen1 == 0 || oLen2 == 0 || oLen1 != s1.denseGen.Len() || oLen2 != s2.denseGen.Len() {
 		return
 	}
-	fixed (ents, sp1, g1, e1, sp2, g2, e2) {
-		// SAFETY: All 7 buffers are pinned; idx < sLen and slot < oLen checked before every deref.
-		unsafe {
-			let ep = ents.AsPtr()
-			let pSp1 = sp1.AsPtr()
-			let pG1 = g1.AsPtr()
-			let pE1 = e1.AsPtr()
-			let pSp2 = sp2.AsPtr()
-			let pG2 = g2.AsPtr()
-			let pE2 = e2.AsPtr()
-			var i: I64 = 0
-			for i < n {
-				let e = *(ep + i)
-				let idx = e.id as I64
-				if e.id != 0u32 && !e.IsPending() && idx < sLen1 && idx < sLen2 {
-					let sl1 = *(pSp1 + idx)
-					let sl2 = *(pSp2 + idx)
-					if sl1 >= 0 && sl2 >= 0 {
-						let k1 = sl1 as I64
-						let k2 = sl2 as I64
-						if k1 < oLen1 && k2 < oLen2 && *(pG1 + k1) == e.gen &&
-								*(pG2 + k2) == e.gen && (*(pE1 + k1)).Equals(e) &&
-								(*(pE2 + k2)).Equals(e) {
-							out.Push(e)
-						}
+	var i: I64 = 0
+	for i < n {
+		let e = ents[i]
+		let idx = e.id as I64
+		if idx > 0 && idx < sLen1 && idx < sLen2 {
+			let sl1 = sp1[idx]
+			if sl1 >= 0 {
+				let sl2 = sp2[idx]
+				if sl2 >= 0 {
+					let k1 = sl1 as I64
+					let k2 = sl2 as I64
+					if k1 < oLen1 && k2 < oLen2 && e1[k1].Equals(e) && e2[k2].Equals(e) {
+						out.Push(e)
 					}
 				}
-				i += 1
 			}
 		}
+		i += 1
 	}
 }
 

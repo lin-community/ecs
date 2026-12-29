@@ -98,7 +98,7 @@ def[T] Storage[T] {
 	@Inline
 	pub fun DenseIndex(self, e: Entity) -> I64 {
 		let idx = e.id as I64
-		if e.id == 0u32 || e.IsPending() || idx >= self.sparse.Len() {
+		if idx == 0 || idx >= self.sparse.Len() {
 			return -1
 		}
 		let s = self.sparse[idx]
@@ -106,13 +106,7 @@ def[T] Storage[T] {
 			return -1
 		}
 		let slot = s as I64
-		if slot >= self.denseData.Len() {
-			return -1
-		}
-		if self.denseGen[slot] != e.gen {
-			return -1
-		}
-		if !self.denseEntities[slot].Equals(e) {
+		if slot >= self.denseEntities.Len() || !self.denseEntities[slot].Equals(e) {
 			return -1
 		}
 		slot
@@ -126,8 +120,11 @@ def[T] Storage[T] {
 			return .Err(EcsError.New(.DeadEntity, "cannot insert component for invalid entity " + e.ToString()))
 		}
 		let idx = e.id as I64
-		for self.sparse.Len() <= idx {
-			self.sparse.Push(-1)
+		if self.sparse.Len() <= idx {
+			self.sparse.Reserve(idx + 1 - self.sparse.Len())
+			for self.sparse.Len() <= idx {
+				self.sparse.Push(-1)
+			}
 		}
 		let s = self.sparse[idx]
 		if s >= 0 {
@@ -168,7 +165,7 @@ def[T] Storage[T] {
 		if slot < 0 {
 			return .None
 		}
-		self.denseData.Get(slot)
+		.Some(self.denseData[slot])
 	}
 
 	/// Fallible lookup with structured diagnostics (missing/dead -> `.DeadEntity`).
@@ -296,20 +293,23 @@ def[T] Storage[T] {
 	}
 
 	/// Swap-removes dense slot `slot` and patches the sparse entry for its entity id.
+	@Inline
 	fun RemoveSlot(var self, slot: I64, entityId: U32) {
-		let last = self.denseData.Len() - 1
+		let denseData = self.denseData
+		let denseEntities = self.denseEntities
+		let denseGen = self.denseGen
+		let sparse = self.sparse
+		let last = denseData.Len() - 1
 		if slot != last {
-			let movedValue = self.denseData[last]
-			let movedEntity = self.denseEntities[last]
-			let movedGen = self.denseGen[last]
-			self.denseData[slot] = movedValue
-			self.denseEntities[slot] = movedEntity
-			self.denseGen[slot] = movedGen
-			self.sparse[movedEntity.id as I64] = slot as I32
+			let movedEntity = denseEntities[last]
+			denseData[slot] = denseData[last]
+			denseEntities[slot] = movedEntity
+			denseGen[slot] = denseGen[last]
+			sparse[movedEntity.id as I64] = slot as I32
 		}
-		_ = self.denseData.Pop()
-		_ = self.denseEntities.Pop()
-		_ = self.denseGen.Pop()
-		self.sparse[entityId as I64] = -1
+		_ = denseData.Pop()
+		_ = denseEntities.Pop()
+		_ = denseGen.Pop()
+		sparse[entityId as I64] = -1
 	}
 }

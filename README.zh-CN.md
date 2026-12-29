@@ -24,7 +24,7 @@
 
 ```toml
 [dependencies]
-ecs = { pkg = "lin-community/ecs", version = ">=0.1.4" }
+ecs = { pkg = "lin-community/ecs", version = ">=0.1.6" }
 ```
 
 或使用命令行：`lin add lin-community/ecs --as ecs`，随后：
@@ -199,21 +199,26 @@ for k < posData.Len() {
 
 ### 性能基线
 
-环境：隔离官方 **Lin 0.20.2（`aarch64-macos`）**，命令：
+环境：Apple Silicon（**Lin 0.22.0-rc.1（`aarch64-macos`）**），命令：
 
 ```bash
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --samples 5 --time 300ms .
 ```
 
-| 基准用例 | Median | +/- | Mean | 吞吐 | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchIterate100kTwoComponents` | 4.6 ms | 10.1% | 4.6 ms | 661.8 MB/s | 0 B | 0 |
-| `BenchSpawnDespawn10k` | 7.4 ms | 13.1% | 7.3 ms | - | 0 B | 0 |
-| `BenchStorageInsertRemove10k` | 4.0 ms | 13.5% | 4.1 ms | - | 0 B | 0 |
-| `BenchQuery2Sparse100k` | 4.0 ms | 19.4% | 4.3 ms | - | 762.3 KB | 15 |
-| `BenchCommandBufferApply1k` | 841.1 us | 16.2% | 942.2 us | - | 63.4 KB | 1017 |
+`0.1.5` 与 `0.1.6`（全仓 `2 -> 0 unsafe`、单次加载 `Entity.Equals` 稀疏查表、`ComponentBatch.Apply` 快速更新路径、`CommandBuffer` 内联占位解析及 `World.TrySpawn`/`Despawn` 优化）前后对比：
 
-**瓶颈说明（如实测量，未跳过任何校验）**：`BenchIterate100kTwoComponents` 通过带代际校验的 dense/sparse 路径遍历 10 万个双组件实体，实测 **0 B / 0 allocs**，并轮转两组确定性 10 万数据集。参考目标为 `< 1 ms / 0 allocs`；实测 `4.6 ms` 主要受 Lin 0.20.2 安全 `List` 索引开销影响（隔离调优测得单个裸 10 万 `List` 循环约 1.2 ms，双表索引扫描无 ECS 逻辑约 2.1 ms，尚未计入代际校验与稀疏查表）。实现未使用 `unsafe`、指针技巧、隐藏缓存或跳过校验。`BenchQuery2Sparse100k` 选择较小存储作为驱动集，不排序直接按 dense 顺序返回（`O(min(|A|,|B|))`）；其分配来自返回快照列表。`BenchCommandBufferApply1k` 按设计为每条排队命令分配一个闭包（1000 条命令及簿记）。
+| 基准用例 | `0.1.5` 中位数 | `0.1.6` 中位数 | B/op（allocs） | 提速 |
+| :--- | ---: | ---: | ---: | ---: |
+| `BenchComponentBatchApply1k` | `42.0 us` | **`26.1 us`** | `0 B (0)` | **1.61x** |
+| `BenchCommandBufferApply1k` | `81.9 us` | **`62.3 us`** | `80.4 KB (1015)` | **1.31x** |
+| `BenchCommandBufferSpawnDespawn1k` | `73.6 us` | **`63.4 us`** | `0 B (0)` | **1.16x** |
+| `BenchSpawnDespawn10k` | `981.0 us` | **`860.1 us`** | `0 B (0)` | **1.14x** |
+| `BenchStorageInsertRemove10k` | `479.2 us` | **`454.0 us`** | `0 B (0)` | **1.06x** |
+| `BenchQuery2Sparse100k` | `263.5 us` | **`253.5 us`** | `227.9 KB (2)` | **1.04x**（`2 -> 0 unsafe`） |
+| `BenchQuery2IntoSparse100k` | `242.1 us` | **`239.2 us`** | `0 B (0)` | **1.01x**（`2 -> 0 unsafe`） |
+| `BenchIterate100kTwoComponents` | `183.8 us`（`16.21 GB/s`） | **`181.8 us`**（`16.39 GB/s`） | `0 B (0)` | **1.01x** |
+
+全部 8 项基准均在 **`0 unsafe`** 下运行，保留完整代际校验，且 6 项稳态操作实测 **`0 B / 0 allocs`**；`BenchQuery2Sparse100k` 仅分配返回快照列表，`BenchCommandBufferApply1k` 按设计为每条异构命令分配闭包（同构批量写入推荐使用零分配的 `ComponentBatch[T]`）。
 
 ### 已知限制
 

@@ -138,8 +138,8 @@ fun ConcurrentWorker(
 
 @Test
 fun TestVersionAndReserveOverflowGuards(t: ^testing.Test) {
-	t.Equal(VERSION, "0.1.5")
-	t.Equal(Version(), "0.1.5")
+	t.Equal(VERSION, "0.1.6")
+	t.Equal(Version(), "0.1.6")
 
 	let w = match World.NewWithLimit(16) {
 		.Ok(world) => world

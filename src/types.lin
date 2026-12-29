@@ -151,6 +151,9 @@ def CommandBuffer {
 	/// Queues a deferred `World.Add` (upsert) for a component value.
 	pub fun Add[T](self, slot: ^Storage[T], e: Entity, value: T) {
 		self.state.ops.Push(.Custom((w: ^World, pending: List[Entity]) => {
+			if !e.IsPending() {
+				return w.Add(slot, e, value)
+			}
 			match ResolveDeferred(pending, e) {
 				.Ok(target) => w.Add(slot, target, value)
 				.Err(err) => .Err(err)
@@ -166,6 +169,10 @@ def CommandBuffer {
 	/// Queues a deferred component removal. Removing a missing or dead component is a no-op.
 	pub fun Remove[T](self, slot: ^Storage[T], e: Entity) {
 		self.state.ops.Push(.Custom((w: ^World, pending: List[Entity]) => {
+			if !e.IsPending() {
+				_ = w.Remove(slot, e)
+				return .Ok(.())
+			}
 			match ResolveDeferred(pending, e) {
 				.Ok(target) => {
 					_ = w.Remove(slot, target)
@@ -183,14 +190,16 @@ def CommandBuffer {
 	/// queue is cleared, and the structured error is returned. On success the operation
 	/// queue is cleared while the resolved spawn table is retained for `Resolve`.
 	pub fun Apply(self, world: ^World) -> Unit ! EcsError {
-		let pending = self.state.pending
-		let n = self.state.ops.Len()
+		let state = self.state
+		let ops = state.ops
+		let pending = state.pending
+		let n = ops.Len()
 		var failure: ?EcsError = .None
 		var i = 0
 		for i < n {
-			match self.state.ops[i] {
+			match ops[i] {
 				.Spawn(token) => {
-					match world.Spawn() {
+					match world.TrySpawn() {
 						.Ok(e) => {
 							pending[token] = e
 						}
@@ -201,13 +210,26 @@ def CommandBuffer {
 					}
 				}
 				.Despawn(e) => {
-					match ResolveDeferred(pending, e) {
-						.Ok(target) => {
-							_ = world.Despawn(target)
+					if e.gen != PENDING_GEN {
+						_ = world.Despawn(e)
+					} else {
+						let pidx = e.id as I64
+						if pidx >= 0 && pidx < pending.Len() {
+							let target = pending[pidx]
+							if !target.IsNull() {
+								_ = world.Despawn(target)
+								i += 1
+								continue
+							}
 						}
-						.Err(err) => {
-							failure = .Some(err)
-							break
+						match ResolveDeferred(pending, e) {
+							.Ok(target) => {
+								_ = world.Despawn(target)
+							}
+							.Err(err) => {
+								failure = .Some(err)
+								break
+							}
 						}
 					}
 				}
@@ -223,7 +245,7 @@ def CommandBuffer {
 			}
 			i += 1
 		}
-		self.state.ops.Clear()
+		ops.Clear()
 		match failure {
 			.Some(err) => .Err(err)
 			.None => .Ok(.())
@@ -327,20 +349,51 @@ def[T] ComponentBatch[T] {
 	pub fun Apply(self, world: ^World) -> Unit ! EcsError {
 		let state = self.state
 		let slot = state.slot
-		let n = state.entities.Len()
+		let entities = state.entities
+		let isAdd = state.isAdd
+		let values = state.values
+		let n = entities.Len()
+		if n == 0 {
+			return .Ok(.())
+		}
+		let alive = world.alive
+		let gens = world.gens
+		let aliveLen = alive.Len()
+		let denseData = slot.denseData
+		let denseEntities = slot.denseEntities
+		let sparse = slot.sparse
 		var vi = 0
 		var failure: ?EcsError = .None
 		var i = 0
 		for i < n {
-			let e = state.entities[i]
-			if e.IsPending() {
+			let e = entities[i]
+			if e.gen == PENDING_GEN {
 				failure = .Some(EcsError.New(.InvalidConfig, "deferred entity requires ApplyResolved: " + e.ToString()))
 				break
 			}
-			if state.isAdd[i] {
-				let val = state.values[vi]
+			if isAdd[i] {
+				let val = values[vi]
 				vi += 1
-				match world.Add(slot, e, val) {
+				let idx = e.id as I64
+				if e.id == 0u32 || idx >= aliveLen || !alive[idx] || gens[idx] != e.gen {
+					failure = .Some(EcsError.New(.DeadEntity, "cannot add component to dead entity " + e.ToString()))
+					break
+				}
+				if !slot.registered {
+					world.Register(slot)
+				}
+				if idx < sparse.Len() {
+					let s = sparse[idx]
+					if s >= 0 {
+						let ds = s as I64
+						if ds < denseData.Len() && denseEntities[ds].Equals(e) {
+							denseData[ds] = val
+							i += 1
+							continue
+						}
+					}
+				}
+				match slot.Insert(e, val) {
 					.Ok(_) => {}
 					.Err(err) => {
 						failure = .Some(err)
@@ -364,21 +417,29 @@ def[T] ComponentBatch[T] {
 	pub fun ApplyResolved(self, world: ^World, cmdBuf: CommandBuffer) -> Unit ! EcsError {
 		let state = self.state
 		let slot = state.slot
+		let entities = state.entities
+		let isAdd = state.isAdd
+		let values = state.values
 		let pending = cmdBuf.state.pending
-		let n = state.entities.Len()
+		let n = entities.Len()
 		var vi = 0
 		var failure: ?EcsError = .None
 		var i = 0
 		for i < n {
-			let target = match ResolveDeferred(pending, state.entities[i]) {
-				.Ok(e) => e
-				.Err(err) => {
-					failure = .Some(err)
-					break
+			let raw = entities[i]
+			let target = if !raw.IsPending() {
+				raw
+			} else {
+				match ResolveDeferred(pending, raw) {
+					.Ok(e) => e
+					.Err(err) => {
+						failure = .Some(err)
+						break
+					}
 				}
 			}
-			if state.isAdd[i] {
-				let val = state.values[vi]
+			if isAdd[i] {
+				let val = values[vi]
 				vi += 1
 				match world.Add(slot, target, val) {
 					.Ok(_) => {}

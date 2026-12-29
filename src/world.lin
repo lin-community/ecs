@@ -44,27 +44,33 @@ def World {
 
 	/// Spawns a new entity, reusing a free id with an incremented generation when possible.
 	/// Returns `.Err(.LimitExceeded)` when the configured entity budget is exhausted.
+	@Inline
 	pub fun Spawn(var self) -> Entity ! EcsError {
-		return self.TrySpawn()
+		self.TrySpawn()
 	}
 
 	/// Alias for `Spawn`.
+	@Inline
 	pub fun Create(var self) -> Entity ! EcsError {
-		self.Spawn()
+		self.TrySpawn()
 	}
 
 	/// Fallible spawn alias returning `.Err(.LimitExceeded)` at the entity budget.
 	pub fun TrySpawn(var self) -> Entity ! EcsError {
-		var id: U32 = 0u32
-		var haveSlot = false
-		for self.free.Len() > 0 {
-			match self.free.Pop() {
+		let free = self.free
+		let alive = self.alive
+		let gens = self.gens
+		let aliveLen = alive.Len()
+		for free.Len() > 0 {
+			match free.Pop() {
 				.Some(candidate) => {
 					let ci = candidate as I64
-					if ci > 0 && ci < self.alive.Len() && !self.alive[ci] && self.gens[ci] < MAX_LIVE_GEN {
-						id = candidate
-						haveSlot = true
-						break
+					if ci > 0 && ci < aliveLen && !alive[ci] && gens[ci] < MAX_LIVE_GEN {
+						let newGen = gens[ci] + 1u32
+						alive[ci] = true
+						gens[ci] = newGen
+						self.count += 1
+						return .Ok(Entity{ id: candidate; gen: newGen })
 					}
 				}
 				.None => {
@@ -72,40 +78,49 @@ def World {
 				}
 			}
 		}
-		if !haveSlot {
-			if self.nextId == 0u32 || self.nextId >= PENDING_GEN || self.nextId as I64 > self.maxEntities {
-				return .Err(EcsError.New(.LimitExceeded, "entity limit reached (" + self.maxEntities.ToString() + ")"))
-			}
-			id = self.nextId
-			self.nextId += 1u32
+		let id = self.nextId
+		if id == 0u32 || id >= PENDING_GEN || id as I64 > self.maxEntities {
+			return .Err(EcsError.New(.LimitExceeded, "entity limit reached (" + self.maxEntities.ToString() + ")"))
 		}
+		self.nextId = id + 1u32
 		let i = id as I64
-		for self.gens.Len() <= i {
-			self.gens.Push(0u32)
-			self.alive.Push(false)
+		for gens.Len() <= i {
+			gens.Push(0u32)
+			alive.Push(false)
 		}
-		self.alive[i] = true
-		self.gens[i] += 1u32
+		let newGen = gens[i] + 1u32
+		alive[i] = true
+		gens[i] = newGen
 		self.count += 1
-		.Ok(Entity{ id: id; gen: self.gens[i] })
+		.Ok(Entity{ id: id; gen: newGen })
 	}
 
 	/// Destroys a live entity, increments its generation, clears all registered storages,
 	/// and returns `true`. Returns `false` for null, stale, or already-despawned handles.
 	pub fun Despawn(var self, e: Entity) -> Bool {
-		if !self.IsAlive(e) {
+		if e.id == 0u32 || e.gen == PENDING_GEN {
 			return false
 		}
 		let i = e.id as I64
-		self.alive[i] = false
-		self.count -= 1
-		let n = self.erasers.Len()
-		var k = 0
-		for k < n {
-			self.erasers[k].run(e)
-			k += 1
+		let alive = self.alive
+		let gens = self.gens
+		if i < 0 || i >= alive.Len() || !alive[i] || gens[i] != e.gen {
+			return false
 		}
-		if self.gens[i] < MAX_LIVE_GEN {
+		alive[i] = false
+		self.count -= 1
+		let erasers = self.erasers
+		let n = erasers.Len()
+		if n == 1 {
+			erasers[0].run(e)
+		} else if n > 1 {
+			var k = 0
+			for k < n {
+				erasers[k].run(e)
+				k += 1
+			}
+		}
+		if gens[i] < MAX_LIVE_GEN {
 			self.free.Push(e.id)
 		}
 		true
@@ -189,7 +204,9 @@ def World {
 		if !self.IsAlive(e) {
 			return .Err(EcsError.New(.DeadEntity, "cannot add component to dead entity " + e.ToString()))
 		}
-		self.Register(slot)
+		if !slot.registered {
+			self.Register(slot)
+		}
 		slot.Insert(e, value)
 	}
 
