@@ -147,7 +147,7 @@ def World {
 		if additional < 0 {
 			return .Err(EcsError.New(.InvalidConfig, "reserve count must be non-negative"))
 		}
-		if self.count + additional > self.maxEntities {
+		if additional > self.maxEntities - self.count {
 			return .Err(EcsError.New(.LimitExceeded, "reserve exceeds maxEntities (" + self.maxEntities.ToString() + ")"))
 		}
 		self.gens.Reserve(additional)

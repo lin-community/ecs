@@ -2,9 +2,7 @@
 
 import std.testing
 
-// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-061 / #ISSUE-063. Keep the single
-// 8-coroutine spawn stress in its own early-running test file before allocation-heavy
-// suites so the 0.20.2 race detector shadow does not produce a sequential-reuse false positive.
+// Concurrent 8-coroutine read/write stress across shared read-only and independent mutable worlds.
 @Test
 fun TestConcurrentSharedAndIndependentRace(t: ^testing.Test) {
 	const N: I64 = 64
@@ -136,4 +134,173 @@ fun ConcurrentWorker(
 		iter += 1
 	}
 	if ok { checksum } else { -1 }
+}
+
+@Test
+fun TestVersionAndReserveOverflowGuards(t: ^testing.Test) {
+	t.Equal(VERSION, "0.1.5")
+	t.Equal(Version(), "0.1.5")
+
+	let w = match World.NewWithLimit(16) {
+		.Ok(world) => world
+		.Err(err) => {
+			t.Fail("unexpected error: " + err.ToString())
+			return
+		}
+	}
+	let e = w.Spawn() ?? Entity.Null()
+	t.Assert(w.IsAlive(e))
+
+	// Signed I64 addition overflow guard: count=1 + I64_MAX must fail cleanly with .LimitExceeded.
+	match w.Reserve(9223372036854775807) {
+		.Ok(_) => t.Fail("expected LimitExceeded on Reserve overflow")
+		.Err(err) => t.Equal(err.kind, .LimitExceeded)
+	}
+	match w.Reserve(-1) {
+		.Ok(_) => t.Fail("expected InvalidConfig on negative Reserve")
+		.Err(err) => t.Equal(err.kind, .InvalidConfig)
+	}
+	match World.NewWithLimits(EcsLimits{ maxEntities: 0 }) {
+		.Ok(_) => t.Fail("expected InvalidConfig on zero maxEntities")
+		.Err(err) => t.Equal(err.kind, .InvalidConfig)
+	}
+}
+
+fun EntityRecycleWorker(workerSalt: I64) -> Bool {
+	const CAP: I64 = 16
+	let w = match World.NewWithLimit(CAP) {
+		.Ok(world) => world
+		.Err(_) => return false
+	}
+	let sA = Storage[I64].New()
+	let sB = Storage[I64].New()
+	let sC = Storage[I64].New()
+
+	let live: List[Entity] = []
+	let stale: List[Entity] = []
+
+	// Fill to capacity and verify budget rejection
+	var i: I64 = 0
+	for i < CAP {
+		let e = match w.Spawn() {
+			.Ok(ent) => ent
+			.Err(_) => return false
+		}
+		match w.Add(sA, e, i + workerSalt) {
+			.Ok(_) => {}
+			.Err(_) => return false
+		}
+		match w.Add(sB, e, i * 7) {
+			.Ok(_) => {}
+			.Err(_) => return false
+		}
+		if i % 2 == 0 {
+			match w.Add(sC, e, i) {
+				.Ok(_) => {}
+				.Err(_) => return false
+			}
+		}
+		live.Push(e)
+		i += 1
+	}
+	match w.Spawn() {
+		.Ok(_) => return false
+		.Err(err) => {
+			if err.kind != .LimitExceeded {
+				return false
+			}
+		}
+	}
+
+	// Aggressively recycle slots across 80 rounds (~80 generation increments per slot)
+	var round: I64 = 0
+	for round < 80 {
+		var k: I64 = 0
+		for k < CAP {
+			let old = live[k]
+			if !w.Despawn(old) {
+				return false
+			}
+			// Double despawn must return false
+			if w.Despawn(old) {
+				return false
+			}
+			stale.Push(old)
+			let fresh = match w.Spawn() {
+				.Ok(ent) => ent
+				.Err(_) => return false
+			}
+			if fresh.id != old.id || fresh.gen <= old.gen {
+				return false
+			}
+			// Stale handle must be rejected by every World operation
+			if w.IsAlive(old) || w.Has(sA, old) || w.Get(sA, old).IsSome() {
+				return false
+			}
+			match w.Add(sA, old, 999) {
+				.Ok(_) => return false
+				.Err(err) => {
+					if err.kind != .DeadEntity {
+						return false
+					}
+				}
+			}
+			match w.TryGet(sA, old) {
+				.Ok(_) => return false
+				.Err(err) => {
+					if err.kind != .DeadEntity {
+						return false
+					}
+				}
+			}
+			match w.Add(sA, fresh, round * 100 + k + workerSalt) {
+				.Ok(_) => {}
+				.Err(_) => return false
+			}
+			match w.Add(sB, fresh, round) {
+				.Ok(_) => {}
+				.Err(_) => return false
+			}
+			if (round + k) % 2 == 0 {
+				match w.Add(sC, fresh, k) {
+					.Ok(_) => {}
+					.Err(_) => return false
+				}
+			}
+			live[k] = fresh
+			k += 1
+		}
+		if w.EntityCount() != CAP || w.Query2(sA, sB).Len() != CAP {
+			return false
+		}
+		if !sA.CheckInvariants() || !sB.CheckInvariants() || !sC.CheckInvariants() {
+			return false
+		}
+		round += 1
+	}
+
+	// Verify all historical stale handles remain dead
+	var si: I64 = 0
+	for si < stale.Len() {
+		if w.IsAlive(stale[si]) || w.Has(sA, stale[si]) {
+			return false
+		}
+		si += 1
+	}
+	true
+}
+
+@Test
+fun TestConcurrentEntityRecycleAndStaleHandleDefense(t: ^testing.Test) {
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 8 {
+		tasks.Push(spawn EntityRecycleWorker(w + 1))
+		w += 1
+	}
+	var i: I64 = 0
+	for i < tasks.Len() {
+		t.Assert(tasks[i].Join(), "concurrent entity recycle worker " + i.ToString())
+		i += 1
+	}
 }
