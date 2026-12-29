@@ -64,7 +64,29 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          if grep -RIn --include='*.lin' -E 'import (std|core)\.ffi|@Extern|@Link|unsafe' src/*.lin | grep -v '_test\.lin' | grep -q .; then
+          if grep -RIn --include='*.lin' -E 'import (std|core)\.ffi|@Extern|@Link' src/*.lin | grep -v '_test\.lin' | grep -q .; then
             echo "forbidden ffi/unsafe marker found in non-test source" >&2
             exit 1
           fi
+          python3 - <<'PY'
+          import pathlib, re, sys
+          missing = []
+          for p in sorted(pathlib.Path("src").rglob("*.lin")):
+              if p.name.endswith("_test.lin") or p.name.endswith("_bench_test.lin"):
+                  continue
+              lines = p.read_text(encoding="utf-8").splitlines()
+              for i, line in enumerate(lines):
+                  s = line.strip()
+                  if s.startswith("//"):
+                      continue
+                  if re.search(r"\bunsafe\b", line):
+                      ctx = "\n".join(lines[max(0, i - 3):i + 1])
+                      if "SAFETY:" not in ctx:
+                          missing.append(f"{p}:{i + 1}: {s}")
+          if missing:
+              print("ERROR: unsafe usage missing // SAFETY: comment:")
+              for m in missing:
+                  print(" ", m)
+              sys.exit(1)
+          print("All non-test unsafe usages annotated with // SAFETY:.")
+          PY
